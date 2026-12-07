@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
-"""HarnessXGate core router — zero-dependency multi-engine AI dispatcher with automatic failover.
+"""HarnessXGate v2 Unified Core Router — zero-dependency multi-engine AI dispatcher.
 
-Engines supported out of the box (auto-discovered, zero hardcoded user paths):
+Engines unified behind one engine (zero hardcoded personal paths):
   1. OpenCode CLI (native on PATH or WSL daemon) — free `opencode/*` models rated by task
-  2. GitHub Copilot CLI (`copilot`) — auto-model selection + agentic support
-  3. FreeLLMAPI / OpenAI-compatible router (`FREELLMAPI_URL`, default http://127.0.0.1:3001)
-  4. Ollama local models (`OLLAMA_HOST`, default http://127.0.0.1:11434) — 100% offline & free
+  2. GitHub Copilot CLI (`copilot`, with Windows `npm-loader.js` bypass) — auto-model + agentic
+  3. FreeLLMAPI / OpenAI-compatible router (`FREELLMAPI_URL`, default http://127.0.0.1:31415)
+  4. DeepAI Code (dynamic port / `T3CODE_PORT` HTTP-SSE + `pi` CLI agentic)
+  5. Ollama local models (`OLLAMA_HOST`, default http://127.0.0.1:11434) — 100% offline & free
+
+Capabilities:
+  - SQLite WAL runtime store (`fleet.db`) + legacy JSON state & event-log mirror
+  - Live dynamic model catalog discovery + per-(engine, model) rate-limit cooldowns
+  - Task auto-classification (`quick`, `code`, `deep`, `review`) & per-engine task ladders
+  - Dual-Brain Tier-1 profile routing (`neon`, `sonnet_med`) for host-driven or headless flows
+  - Detailed session/turn inspection across OpenCode, Copilot CLI, and DeepAI Code
 
 SECURITY:
-  - Reads API keys and local service passwords strictly in memory from env vars or `~/.harnessxgate/.env`.
-  - Never logs, prints, or serializes API keys or auth credentials.
+  - Reads API keys and local service passwords strictly in memory from env vars or `0600` config.
+  - Never logs, prints, or serializes raw API keys, Bearer tokens, or Basic passwords.
+  - Explicit `--engine` never silently falls over to an unrequested cloud engine.
+  - `--no-freellmapi` hard-blocks FreeLLMAPI and `freellmapi/*` routes.
 """
 
 from __future__ import annotations
@@ -23,26 +33,75 @@ import pathlib
 import platform
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any
 
+from harnessxgate.store import FleetStore
+
 # ---------------------------------------------------------------------------
-# Portable Paths & Configuration
+# Portable Paths & Runtime Store
 # ---------------------------------------------------------------------------
 
 HOME_DIR = pathlib.Path(os.environ.get("HARNESSXGATE_HOME") or (pathlib.Path.home() / ".harnessxgate"))
 STATE_PATH = HOME_DIR / "fleet_state.json"
 EVENTS_LOG_PATH = HOME_DIR / "fleet_events.log"
 CONFIG_PATH = HOME_DIR / "config.json"
+EVENTS_MAX_BYTES = 2_000_000
 _STATE_LOCK = threading.RLock()
 _LOCK_LOCAL = threading.local()
+_STORES: dict[str, FleetStore] = {}
+
+
+def get_store() -> FleetStore:
+    """Return the SQLite WAL FleetStore bound to the active HOME_DIR."""
+    db_path = HOME_DIR / "fleet.db"
+    key = str(db_path)
+    with _STATE_LOCK:
+        st = _STORES.get(key)
+        if st is None:
+            st = FleetStore(db_path)
+            _STORES[key] = st
+        return st
+
+
+def _env_path(name: str) -> pathlib.Path | None:
+    v = os.environ.get(name, "").strip()
+    return pathlib.Path(v) if v else None
+
+
+def _wsl_distro() -> str:
+    cfg = load_user_config()
+    return (
+        os.environ.get("HARNESSXGATE_WSL_DISTRO", "").strip()
+        or os.environ.get("FLEET_WSL_DISTRO", "").strip()
+        or str(cfg.get("wsl_distro") or "").strip()
+        or "Debian"
+    )
+
+
+def _wsl_home() -> str:
+    cfg = load_user_config()
+    v = (
+        os.environ.get("HARNESSXGATE_WSL_HOME", "").strip()
+        or os.environ.get("FLEET_WSL_HOME", "").strip()
+        or str(cfg.get("wsl_home") or "").strip()
+    )
+    if v:
+        return v
+    return str(pathlib.Path.home()) if os.name == "posix" else "/home/user"
+
+
+def _wsl_unc(rel: str) -> pathlib.Path:
+    return pathlib.Path("\\\\wsl.localhost\\" + _wsl_distro() + "\\" + _wsl_home().replace("/", "\\") + "\\" + rel)
 
 
 @contextlib.contextmanager
@@ -57,11 +116,12 @@ def _state_file_lock():
             _LOCK_LOCAL.depth = depth
         return
     ensure_home()
-    lock_path = HOME_DIR / "fleet_state.lock"
+    lock_path = STATE_PATH.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     _LOCK_LOCAL.depth = 1
     try:
-        if os.name == "nt":  # pragma: no cover - exercised on Windows hosts
+        if os.name == "nt":  # pragma: no cover
             import msvcrt
 
             msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
@@ -94,10 +154,15 @@ def _unique_tmp(path: pathlib.Path) -> pathlib.Path:
 def _preview(text: str, limit: int = 100) -> str:
     """Persisted preview: hashed by default; plain excerpt only with HARNESSXGATE_PERSIST_PREVIEW=1."""
     norm = " ".join(str(text).strip().split())
-    if os.environ.get("HARNESSXGATE_PERSIST_PREVIEW") == "1":
+    if os.environ.get("HARNESSXGATE_PERSIST_PREVIEW") == "1" or os.environ.get("FLEET_PERSIST_PREVIEW") == "1":
         return norm[:limit]
     digest = hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:12]
     return f"[redacted:{digest} {len(norm)} chars]"
+
+
+# ---------------------------------------------------------------------------
+# Task Ladders, Classifier & Dual-Brain Profiles
+# ---------------------------------------------------------------------------
 
 OPENCODE_TASK_LADDERS: dict[str, list[str]] = {
     "quick": [
@@ -133,13 +198,135 @@ OPENCODE_TASK_LADDERS: dict[str, list[str]] = {
 }
 
 COPILOT_MODEL_FALLBACKS: list[str | None] = [None, "mai-code-2-flash", "gpt-6-luna"]
-FREELLMAPI_TASK_MODELS: dict[str, str] = {
-    "quick": "auto:smartnfast",
-    "code": "auto:best-free-pool",
-    "deep": "auto:best-free-pool",
-    "review": "auto:best-free-pool",
+
+DEEPAI_TASK_LADDERS: dict[str, list[str]] = {
+    "quick": ["glm-5.3-flash", "deepseek-v4.1-flash", "mimo-2.6-flash", "qwen-3.8-flash", "minimax-m3.1-flash"],
+    "code": ["glm-5.3-flash", "deepseek-v4.1-flash", "qwen-3.8-flash", "mimo-2.6-flash", "minimax-m3.1-flash"],
+    "deep": ["deepseek-v4.1-flash", "glm-5.3-flash", "minimax-m3", "glm-5.3", "kimi-k3.1-pro"],
+    "review": ["deepseek-v4.1-flash", "glm-5.3", "kimi-k3.1-pro", "minimax-m3"],
 }
 
+FREELLMAPI_TASK_LADDERS: dict[str, list[str]] = {
+    "quick": [
+        "auto:vex-turbo",
+        "auto:smartnfast",
+        "mistral-code",
+        "laguna-xs-2.1",
+        "agnes-3.0-flash",
+        "auto:best-free-pool",
+        "auto",
+    ],
+    "code": [
+        "auto:vex-code-elite",
+        "auto:best-free-pool",
+        "qwen3.8-flash-next",
+        "deepseek-v4-flash",
+        "mistral-code",
+        "laguna-xs-2.1",
+    ],
+    "deep": [
+        "auto:vex-code-elite",
+        "nemotron-3-ultra-550b",
+        "qwen3.5-397b",
+        "deepseek-v4-flash",
+        "nemotron-3.5-super-vl",
+        "auto:best-free-pool",
+    ],
+    "review": [
+        "auto:vex-code-elite",
+        "nemotron-3-ultra-550b",
+        "qwen3.8-flash-next",
+        "qwen3.5-397b",
+        "deepseek-v4-flash",
+        "auto:best-free-pool",
+    ],
+}
+
+FREELLMAPI_TASK_MODELS: dict[str, str] = {
+    "quick": "auto:smartnfast",
+    "code": "auto:vex-code-elite",
+    "deep": "auto:vex-code-elite",
+    "review": "auto:vex-code-elite",
+}
+
+DEFAULT_BRAIN_PROFILES: dict[str, dict[str, Any]] = {
+    "neon": {
+        "family": "gemini",
+        "role": "planner_architect",
+        "engine": "auto",
+        "model": None,
+        "task": "deep",
+        "description": "Primary Planner / Architect (host Gemini 4 Neon or headless deep ladder)",
+    },
+    "sonnet_med": {
+        "family": "claude",
+        "role": "advisor_reviewer",
+        "engine": "copilot",
+        "model": "claude-sonnet-4.5",
+        "task": "review",
+        "description": "Cross-family Advisor / Tier-1 Reviewer (Claude Sonnet Medium via host or Copilot/API)",
+    },
+}
+
+_REVIEW_RE = re.compile(
+    r"\b(code review|pr review|review this|review the|audit|security audit|find bugs|vulnerabilit|regression|rls check|critique|diff review)\b",
+    re.IGNORECASE,
+)
+_DEEP_RE = re.compile(
+    r"\b(architect|architecture|system design|trade-?off|root cause|rfc|migration plan|refactor plan|deep dive|benchmark analysis|postmortem|invariants|multi-step plan|prove)\b",
+    re.IGNORECASE,
+)
+_CODE_RE = re.compile(
+    r"(```|\.(ts|tsx|js|jsx|py|sql|css|html|json|yaml|yml|rs|go|cs|java|cpp|sh|ps1)\b|"
+    r"\b(function|class|component|typescript|javascript|python|react|supabase|sql|vitest|pytest|regex|endpoint|handler|hook|refactor|implement|fix|debug|bug|error|exception|traceback|stack trace|unit test|type guard|interface|schema|query|script)\b)",
+    re.IGNORECASE,
+)
+_QUICK_HINT_RE = re.compile(
+    r"\b(reply with only|tldr|tl;dr|one line|one-liner|in one sentence|briefly|quick question|what is|define|ping|pong|translate)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_task(prompt: str, *, agentic: bool = False) -> str:
+    """Automatically choose quick / code / deep / review from prompt complexity & intent."""
+    text = prompt.strip()
+    if _REVIEW_RE.search(text):
+        return "review"
+    if _DEEP_RE.search(text) or len(text) >= 1400:
+        return "deep"
+    if agentic or _CODE_RE.search(text):
+        return "code"
+    if len(text) <= 280 or _QUICK_HINT_RE.search(text):
+        return "quick"
+    return "code"
+
+
+def get_brain_profiles() -> dict[str, dict[str, Any]]:
+    """Return configured Tier-1 Brain profiles (defaults merged with user config & env)."""
+    profiles = {k: dict(v) for k, v in DEFAULT_BRAIN_PROFILES.items()}
+    cfg = load_user_config()
+    custom = cfg.get("brain_profiles")
+    if isinstance(custom, dict):
+        for name, spec in custom.items():
+            if isinstance(spec, dict):
+                base = dict(profiles.get(name, {}))
+                base.update(spec)
+                profiles[name] = base
+    for key, env_var in (("neon", "HARNESSXGATE_BRAIN_PRIMARY"), ("sonnet_med", "HARNESSXGATE_BRAIN_ADVISOR")):
+        raw = os.environ.get(env_var, "").strip()
+        if raw:
+            if ":" in raw:
+                eng, mod = raw.split(":", 1)
+                profiles[key]["engine"] = eng.strip()
+                profiles[key]["model"] = mod.strip() or None
+            else:
+                profiles[key]["model"] = raw
+    return profiles
+
+
+# ---------------------------------------------------------------------------
+# Config, Env & HTTP Helpers
+# ---------------------------------------------------------------------------
 
 def ensure_home() -> pathlib.Path:
     HOME_DIR.mkdir(parents=True, exist_ok=True)
@@ -161,7 +348,7 @@ def save_user_config(cfg: dict[str, Any]) -> pathlib.Path:
     tmp = _unique_tmp(CONFIG_PATH)
     tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     try:
-        os.chmod(tmp, 0o600)  # config may hold an API key: owner-only
+        os.chmod(tmp, 0o600)
     except OSError:
         pass
     tmp.replace(CONFIG_PATH)
@@ -174,6 +361,14 @@ def save_user_config(cfg: dict[str, Any]) -> pathlib.Path:
 
 def _http_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _tcp_alive(host: str, port: int, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def _http_json(
@@ -190,21 +385,22 @@ def _http_json(
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     resp = opener.open(req, timeout=timeout)
-    raw = resp.read(5_242_881).decode("utf-8", errors="replace")  # 5 MiB cap: never slurp unbounded bodies
+    raw = resp.read(5_242_881).decode("utf-8", errors="replace")
     return resp.status, json.loads(raw) if raw.strip() else {}
 
 
 def _read_env_files() -> dict[str, str]:
     """Read optional key=value env files without ever exposing values to logs."""
+    hermes_env = _env_path("FLEET_HERMES_ENV") or (pathlib.Path.home() / "AppData" / "Local" / "hermes" / ".env")
     candidates = [
         HOME_DIR / ".env",
-        pathlib.Path.home() / "AppData" / "Local" / "hermes" / ".env",
+        hermes_env,
         pathlib.Path.home() / ".config" / "harnessxgate" / ".env",
     ]
-    allowed = {"FREELLMAPI_API_KEY", "HERMES_CUSTOM_1_API_KEY", "HARNESSXGATE_API_KEY"}
+    allowed = {"FREELLMAPI_API_KEY", "HERMES_CUSTOM_1_API_KEY", "HARNESSXGATE_API_KEY", "DEEPAI_BEARER_TOKEN"}
     found: dict[str, str] = {}
     for p in candidates:
-        if not p.exists():
+        if not p.exists() or not p.is_file():
             continue
         try:
             for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -226,7 +422,7 @@ def _get_freellmapi_url() -> str:
     return str(
         os.environ.get("FREELLMAPI_URL")
         or cfg.get("freellmapi_url")
-        or "http://127.0.0.1:3001"
+        or "http://127.0.0.1:31415"
     ).rstrip("/")
 
 
@@ -242,8 +438,7 @@ def _get_freellmapi_key() -> str | None:
         val = os.environ.get(env_name, "").strip()
         if val:
             return val
-    # Deliberately NO OPENAI_API_KEY fallback: a generic OpenAI key must never be
-    # sent to whatever FREELLMAPI_URL happens to point at.
+    # Deliberately NO OPENAI_API_KEY fallback.
     return None
 
 
@@ -262,7 +457,7 @@ _WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/]")
 def _win_to_wsl_path(path_str: str) -> str:
     s = str(path_str).strip()
     m = _WIN_DRIVE_RE.match(s)
-    if m:  # Windows-style input works on POSIX too (Path.resolve() would mangle it)
+    if m:
         rest = s[2:].replace("\\", "/")
         return f"/mnt/{m.group(1).lower()}{rest}"
     return pathlib.Path(s).resolve().as_posix()
@@ -284,12 +479,21 @@ def _resolve_copilot_bin() -> str | None:
     return None
 
 
+def _resolve_copilot_cmd() -> list[str] | None:
+    """Resolve Copilot CLI command, bypassing Windows .cmd wrappers via node npm-loader.js when present."""
+    npm_loader = pathlib.Path.home() / "AppData" / "Roaming" / "npm" / "node_modules" / "@github" / "copilot" / "npm-loader.js"
+    node_bin = shutil.which("node")
+    if node_bin and npm_loader.exists():
+        return [node_bin, str(npm_loader)]
+    bin_path = _resolve_copilot_bin()
+    return [bin_path] if bin_path else None
+
+
 def _detect_wsl_opencode() -> tuple[str | None, str | None, str | None]:
-    """On Windows, detect (wsl_distro, opencode_bin_path, service_url) if WSL OpenCode is installed."""
     if platform.system() != "Windows" or not shutil.which("wsl"):
         return None, None, None
     cfg = load_user_config()
-    distro = str(os.environ.get("HARNESSXGATE_WSL_DISTRO") or cfg.get("wsl_distro") or "").strip()
+    distro = str(os.environ.get("HARNESSXGATE_WSL_DISTRO") or os.environ.get("FLEET_WSL_DISTRO") or cfg.get("wsl_distro") or "").strip()
     distros = [distro] if distro else ["Debian", "Ubuntu"]
     for d in distros:
         try:
@@ -318,16 +522,14 @@ def _detect_wsl_opencode() -> tuple[str | None, str | None, str | None]:
 
 
 def _resolve_opencode_runtime() -> dict[str, Any]:
-    """Resolve native OpenCode binary first, then WSL OpenCode on Windows."""
     cfg = load_user_config()
     url_override = str(os.environ.get("OPENCODE_URL") or cfg.get("opencode_url") or "").strip()
-    native = shutil.which("opencode")
+    native = os.environ.get("OPENCODE_BIN", "").strip() or shutil.which("opencode")
     if not native:
         local_bin = pathlib.Path.home() / ".opencode" / "bin" / ("opencode.exe" if platform.system() == "Windows" else "opencode")
         if local_bin.exists():
             native = str(local_bin)
 
-    # Prefer WSL OpenCode on Windows if its daemon is actively running; otherwise native.
     if platform.system() == "Windows":
         distro, wsl_bin, wsl_url = _detect_wsl_opencode()
         if distro and wsl_bin and wsl_url:
@@ -344,7 +546,16 @@ def _resolve_opencode_runtime() -> dict[str, Any]:
 
 
 def _get_opencode_service_auth(rt: dict[str, Any]) -> str | None:
-    candidates: list[pathlib.Path] = [pathlib.Path.home() / ".config" / "opencode" / "service.json"]
+    candidates: list[pathlib.Path] = [
+        p
+        for p in [
+            _env_path("OPENCODE_SERVICE_JSON"),
+            pathlib.Path.home() / ".config" / "opencode" / "service.json",
+            pathlib.Path(_wsl_home()) / ".config/opencode/service.json",
+            _wsl_unc(".config\\opencode\\service.json") if platform.system() == "Windows" else None,
+        ]
+        if p is not None
+    ]
     if rt.get("mode") == "wsl" and rt.get("distro"):
         try:
             proc = subprocess.run(
@@ -373,14 +584,151 @@ def _get_opencode_service_auth(rt: dict[str, Any]) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Live State Registry & Event Log
+# DeepAI Discovery & Transport Probing (ported from fleet-router)
+# ---------------------------------------------------------------------------
+
+def _deepai_models_candidates() -> list[pathlib.Path]:
+    home = pathlib.Path.home()
+    wsl_h = _wsl_home()
+    cands = [
+        _env_path("DEEPAI_MODELS_JSON"),
+        home / ".deepai-code" / "userdata" / "deepai" / "pi" / "deepai" / "models.json",
+        pathlib.Path(wsl_h) / ".deepai-code/userdata/deepai/pi/deepai/models.json",
+        pathlib.Path(wsl_h) / ".config/deepai-pi/models.json",
+    ]
+    if platform.system() == "Windows":
+        cands.append(_wsl_unc(".config\\deepai-pi\\models.json"))
+    return [p for p in cands if p is not None]
+
+
+def _probe_deepai_transport(opener: urllib.request.OpenerDirector, base_url: str, api_key: str) -> tuple[bool, bool, str]:
+    try:
+        req = urllib.request.Request(f"{base_url}/", method="GET")
+        resp = opener.open(req, timeout=1.5)
+        return True, True, f"HTTP {resp.status}"
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        reachable = "deepai_connection_error" in body or exc.code in {400, 401, 403, 404}
+        if not reachable:
+            return False, False, f"HTTP {exc.code}"
+    except Exception as exc:
+        return False, False, str(exc)
+
+    try:
+        sid = str(uuid.uuid4())
+        req = urllib.request.Request(
+            f"{base_url}/chat/completions",
+            data=json.dumps({"model": "glm-5.3-flash", "stream": False, "messages": []}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "session_id": sid,
+                "x-client-request-id": sid,
+                "x-session-affinity": sid,
+            },
+            method="POST",
+        )
+        resp = opener.open(req, timeout=2.0)
+        return True, True, f"POST HTTP {resp.status}"
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        if exc.code in {401, 403} or "transport authentication" in body.lower():
+            return True, False, f"POST HTTP {exc.code} (transport auth required)"
+        return True, True, f"POST HTTP {exc.code}"
+    except Exception as exc:
+        return True, False, f"POST error: {exc}"
+
+
+def _probe_deepai_configs() -> list[dict[str, Any]]:
+    configs: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    env_keys = _read_env_files()
+    for path in _deepai_models_candidates():
+        key = str(path)
+        if key in seen_paths or not path.exists():
+            continue
+        seen_paths.add(key)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception as exc:
+            configs.append({"path": key, "error": type(exc).__name__})
+            continue
+        if not isinstance(data, dict):
+            configs.append({"path": key, "error": "MalformedModelsJson"})
+            continue
+        prov_raw = data.get("providers", {})
+        prov = prov_raw.get("deepai", {}) if isinstance(prov_raw, dict) else {}
+        if not isinstance(prov, dict):
+            prov = {}
+        base_url = str(prov.get("baseUrl", "")).rstrip("/")
+        api_key = env_keys.get("DEEPAI_BEARER_TOKEN") or os.environ.get("DEEPAI_BEARER_TOKEN", "").strip() or str(prov.get("apiKey", ""))
+        raw_models = [m for m in prov.get("models", []) if isinstance(m, dict) and m.get("id")]
+        models = [m["id"] for m in raw_models]
+
+        def _safe_int(v: object) -> int:
+            try:
+                return int(float(str(v).strip() or "0"))
+            except (TypeError, ValueError):
+                return 0
+
+        theos_map = {m["id"]: _safe_int(m.get("theosPerRequest", "0")) for m in raw_models}
+        configs.append({
+            "path": key,
+            "base_url": base_url,
+            "has_key": bool(api_key),
+            "models": models,
+            "theos": theos_map,
+            "_api_key": api_key,
+        })
+    t3_port = os.environ.get("T3CODE_PORT", "").strip()
+    if configs and t3_port:
+        pinned = dict(configs[0])
+        pinned["path"] = f"T3CODE_PORT:{t3_port}"
+        pinned["base_url"] = f"http://127.0.0.1:{t3_port}"
+        if pinned["base_url"] not in {c.get("base_url") for c in configs}:
+            configs.insert(0, pinned)
+    return configs
+
+
+def _select_live_deepai() -> dict[str, Any] | None:
+    opener = _http_opener()
+    configs = _probe_deepai_configs()
+    fallback_reachable: dict[str, Any] | None = None
+    for cfg in configs:
+        base_url = cfg.get("base_url")
+        api_key = cfg.get("_api_key")
+        if not base_url or not api_key:
+            continue
+        reachable, authed, detail = _probe_deepai_transport(opener, base_url, api_key)
+        cfg["reachable"] = reachable
+        cfg["transport_authed"] = authed
+        cfg["probe_status"] = detail
+        if reachable and authed:
+            return cfg
+        if reachable and fallback_reachable is None:
+            fallback_reachable = cfg
+    return fallback_reachable or (configs[0] if configs else None)
+
+
+# ---------------------------------------------------------------------------
+# Live State Registry (SQLite WAL + JSON/Log Compatibility Mirror)
 # ---------------------------------------------------------------------------
 
 def _emit_event(msg: str) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{ts}] {msg}"
     try:
+        get_store().append_event(line)
+    except Exception:
+        pass
+    try:
         with _state_file_lock():
+            try:
+                if EVENTS_LOG_PATH.exists() and EVENTS_LOG_PATH.stat().st_size > EVENTS_MAX_BYTES:
+                    EVENTS_LOG_PATH.replace(EVENTS_LOG_PATH.with_suffix(".log.1"))
+            except OSError:
+                pass
+            EVENTS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
             with EVENTS_LOG_PATH.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
     except Exception:
@@ -392,24 +740,24 @@ def _emit_event(msg: str) -> None:
         pass
 
 
-def _read_state_file() -> dict[str, Any]:
+def _mirror_state_json() -> None:
+    """Keep legacy fleet_state.json in sync with SQLite WAL store for backward compatibility."""
     try:
-        data = json.loads(STATE_PATH.read_text(encoding="utf-8")) if STATE_PATH.exists() else {}
-        return data if isinstance(data, dict) else {}
+        st = get_store().get_status(events_limit=0, recent_limit=30, ttl_s=_stale_ttl_s())
+        active_map = {str(r["run_id"]): r for r in st.get("active_runs", [])}
+        payload = {
+            "active_count": st["active_count"],
+            "by_engine": st["by_engine"],
+            "active": active_map,
+            "recent": st["recent_runs"],
+        }
+        with _state_file_lock():
+            STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _unique_tmp(STATE_PATH)
+            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(STATE_PATH)
     except Exception:
-        return {}
-
-
-def _write_state_file(active: dict[str, Any], recent: list[Any]) -> None:
-    by_engine: dict[str, int] = {}
-    for item in active.values():
-        if isinstance(item, dict):
-            eng = str(item.get("engine", "unknown"))
-            by_engine[eng] = by_engine.get(eng, 0) + 1
-    new_state = {"active_count": len(active), "by_engine": by_engine, "active": active, "recent": recent}
-    tmp = _unique_tmp(STATE_PATH)
-    tmp.write_text(json.dumps(new_state, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(STATE_PATH)
+        pass
 
 
 def _safe_ts(value: Any, fallback: float) -> float:
@@ -420,81 +768,42 @@ def _safe_ts(value: Any, fallback: float) -> float:
 
 
 def _stale_ttl_s() -> float:
+    raw = os.environ.get("HARNESSXGATE_STALE_TTL_S") or os.environ.get("FLEET_STALE_TTL_S") or "900"
     try:
-        return max(60.0, float(os.environ.get("HARNESSXGATE_STALE_TTL_S", "900")))
+        return max(60.0, float(raw))
     except ValueError:
         return 900.0
 
 
 def _update_run_state(run_id: str, entry: dict[str, Any] | None, *, finish: dict[str, Any] | None = None) -> None:
-    with _state_file_lock():
-        state = _read_state_file()
-        active = state.get("active") if isinstance(state.get("active"), dict) else {}
-        recent = state.get("recent") if isinstance(state.get("recent"), list) else []
-        if entry is not None:
-            active[run_id] = entry
-        if finish is not None:
-            active.pop(run_id, None)
-            recent.insert(0, finish)
-            recent = recent[:30]
-        _write_state_file(active, recent)
+    store = get_store()
+    if entry is not None:
+        store.upsert_active_run(run_id, entry)
+    if finish is not None:
+        store.finish_run(run_id, finish)
+    _mirror_state_json()
 
 
 def get_fleet_status(events_limit: int = 30) -> dict[str, Any]:
-    now = time.time()
-    ttl = _stale_ttl_s()
-    with _state_file_lock():
-        state = _read_state_file()
-        active_dict = state.get("active") if isinstance(state.get("active"), dict) else {}
-        recent = state.get("recent") if isinstance(state.get("recent"), list) else []
-        # Stale reaper: a killed/timed-out run must not haunt `active` forever.
-        reaped: list[str] = []
-        for rid in list(active_dict):
-            item = active_dict[rid]
-            started = _safe_ts(item.get("started_ts") if isinstance(item, dict) else None, now)
-            if now - started > ttl:
-                stale = dict(item) if isinstance(item, dict) else {}
-                recent.insert(0, {
-                    "run_id": rid, "ok": False, "engine": stale.get("engine", "unknown"),
-                    "model": stale.get("model", "unknown"), "task": stale.get("task", "code"),
-                    "elapsed_s": round(now - started, 2), "failovers": 0,
-                    "prompt_preview": stale.get("prompt_preview", ""),
-                    "reply_preview": "[reaped: stale run exceeded TTL]",
-                })
-                del active_dict[rid]
-                reaped.append(rid)
-        if reaped:
-            _write_state_file(active_dict, recent[:30])
-        events: list[str] = []
-        if EVENTS_LOG_PATH.exists():
-            events = EVENTS_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-events_limit:]
-    active_list = []
-    for rid, item in active_dict.items():
-        rec = dict(item) if isinstance(item, dict) else {}
-        rec["run_id"] = rid
-        rec["elapsed_s"] = round(max(0.0, now - _safe_ts(rec.get("started_ts"), now)), 1)
-        active_list.append(rec)
-    by_engine: dict[str, int] = {}
-    for rec in active_list:
-        eng = str(rec.get("engine", "unknown"))
-        by_engine[eng] = by_engine.get(eng, 0) + 1
-    return {
-        "ok": True,
-        "active_count": len(active_list),
-        "by_engine": by_engine,
-        "active_runs": active_list,
-        "recent_runs": recent[:20],
-        "recent_events": events,
-    }
+    st = get_store().get_status(events_limit=events_limit, recent_limit=20, ttl_s=_stale_ttl_s())
+    if not st["recent_events"] and EVENTS_LOG_PATH.exists():
+        try:
+            st["recent_events"] = EVENTS_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-events_limit:]
+        except OSError:
+            pass
+    _mirror_state_json()
+    return st
 
 
 def clear_events() -> None:
+    get_store().clear_events()
     with _state_file_lock():
+        EVENTS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         EVENTS_LOG_PATH.write_text("", encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
-# Engine Health Checks
+# Engine Health Checks & Live Dynamic Model Catalog
 # ---------------------------------------------------------------------------
 
 def check_opencode_health() -> dict[str, Any]:
@@ -521,8 +830,6 @@ def check_opencode_health() -> dict[str, Any]:
         ver = (proc.stdout or proc.stderr or "").strip().splitlines()
         result["version"] = ver[0].strip() if ver else None
         result["status"] = "healthy" if proc.returncode == 0 else "down"
-        # model_count stays 0 until a live catalogue probe proves real models;
-        # the configured ladder size is reported separately, never as a catalogue count.
         result["configured_ladder_count"] = sum(len(v) for v in OPENCODE_TASK_LADDERS.values())
     except Exception as exc:
         result["status"] = "down"
@@ -549,12 +856,14 @@ def check_opencode_health() -> dict[str, Any]:
 def check_copilot_health() -> dict[str, Any]:
     bin_path = _resolve_copilot_bin()
     cfg_path = pathlib.Path.home() / ".copilot" / "config.json"
+    db_path = pathlib.Path.home() / ".copilot" / "session-store.db"
     result: dict[str, Any] = {
         "engine": "copilot",
         "status": "not_installed",
         "binary": bin_path,
         "version": None,
         "auth_configured": False,
+        "model_count": 0,
         "setup_hint": "Install GitHub Copilot CLI & run: copilot login",
     }
     if not bin_path:
@@ -562,10 +871,13 @@ def check_copilot_health() -> dict[str, Any]:
     if cfg_path.exists():
         try:
             raw = cfg_path.read_text(encoding="utf-8", errors="replace")
-            parsed = json.loads(raw)
+            lines = [ln for ln in raw.splitlines() if not ln.lstrip().startswith("//")]
+            parsed = json.loads("\n".join(lines))
             users: Any = None
             if isinstance(parsed, dict):
                 users = parsed.get("loggedInUsers") or parsed.get("logged_in_users") or parsed.get("users")
+                if parsed.get("lastLoggedInUser") and not users:
+                    users = [parsed.get("lastLoggedInUser")]
             result["auth_configured"] = bool(users) if users is not None else ("loggedInUsers" in raw and "login" in raw)
         except Exception:
             pass
@@ -582,6 +894,23 @@ def check_copilot_health() -> dict[str, Any]:
     except Exception as exc:
         result["status"] = "down"
         result["error"] = str(exc)
+
+    if db_path.exists():
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                seen_models = [
+                    r[0]
+                    for r in con.execute(
+                        "SELECT DISTINCT model FROM assistant_usage_events WHERE model IS NOT NULL"
+                    ).fetchall()
+                ]
+            finally:
+                con.close()
+            result["observed_models"] = seen_models
+            result["model_count"] = len(seen_models)
+        except Exception:
+            pass
     return result
 
 
@@ -594,6 +923,7 @@ def check_freellmapi_health() -> dict[str, Any]:
         "status": "down",
         "key_configured": bool(key),
         "model_count": 0,
+        "models": [],
         "setup_hint": "Set FREELLMAPI_URL + FREELLMAPI_API_KEY via `hxg setup` (works with FreeLLMAPI, OpenRouter, Groq, etc.)",
     }
     try:
@@ -611,8 +941,9 @@ def check_freellmapi_health() -> dict[str, Any]:
                 timeout=4.0,
             )
             if st == 200 and isinstance(models, dict):
-                rows = models.get("data", [])
-                result["model_count"] = len(rows) if isinstance(rows, list) else 0
+                rows = [m.get("id") for m in models.get("data", []) if isinstance(m, dict) and m.get("id")]
+                result["models"] = rows
+                result["model_count"] = len(rows)
                 result["status"] = "healthy"
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
@@ -627,6 +958,50 @@ def check_freellmapi_health() -> dict[str, Any]:
         result["status"] = "auth_required"
         result["error"] = "Missing FREELLMAPI_API_KEY (run `hxg setup`)"
     return result
+
+
+def check_deepai_health() -> dict[str, Any]:
+    configs = _probe_deepai_configs()
+    opener = _http_opener()
+    endpoints: list[dict[str, Any]] = []
+    active: dict[str, Any] | None = None
+    auth_blocked: dict[str, Any] | None = None
+    for cfg in configs:
+        base_url = cfg.get("base_url", "")
+        reachable = False
+        transport_authed = False
+        probe_detail = ""
+        if base_url and cfg.get("_api_key"):
+            reachable, transport_authed, probe_detail = _probe_deepai_transport(opener, base_url, cfg["_api_key"])
+        entry = {
+            "config_path": cfg.get("path"),
+            "base_url": base_url,
+            "reachable": reachable,
+            "transport_authed": transport_authed,
+            "probe": probe_detail,
+            "key_configured": cfg.get("has_key", False),
+            "model_count": len(cfg.get("models", [])),
+        }
+        endpoints.append(entry)
+        if reachable and cfg.get("has_key"):
+            if transport_authed and active is None:
+                active = {"entry": entry, "models": cfg.get("models", []), "theos": cfg.get("theos", {})}
+            elif not transport_authed and auth_blocked is None:
+                auth_blocked = {"entry": entry, "models": cfg.get("models", []), "theos": cfg.get("theos", {})}
+    chosen = active or auth_blocked
+    theos_map = chosen["theos"] if chosen else {}
+    status = "healthy" if active else ("auth_required" if auth_blocked else "not_installed" if not configs else "down")
+    return {
+        "engine": "deepai",
+        "status": status,
+        "base_url": chosen["entry"]["base_url"] if chosen else None,
+        "model_count": chosen["entry"]["model_count"] if chosen else 0,
+        "zero_theos_models": [m for m, cost in theos_map.items() if cost == 0],
+        "paid_theos_models": {m: cost for m, cost in theos_map.items() if cost > 0},
+        "models": chosen["models"] if chosen else [],
+        "discovered_configs": endpoints,
+        "setup_hint": "Optional DeepAI Code proxy (set T3CODE_PORT or DEEPAI_MODELS_JSON).",
+    }
 
 
 def check_ollama_health() -> dict[str, Any]:
@@ -658,8 +1033,79 @@ def check_all_health() -> dict[str, Any]:
         "opencode": check_opencode_health(),
         "copilot": check_copilot_health(),
         "freellmapi": check_freellmapi_health(),
+        "deepai": check_deepai_health(),
         "ollama": check_ollama_health(),
     }
+
+
+def refresh_model_catalog(health: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Dynamically discover live models across all 5 engines and persist to SQLite WAL."""
+    h = health or check_all_health()
+    store = get_store()
+    summary: dict[str, int] = {}
+
+    # FreeLLMAPI
+    fl_models = h.get("freellmapi", {}).get("models") or []
+    if fl_models:
+        store.upsert_catalog_models("freellmapi", [{"model_id": m, "live": True} for m in fl_models])
+        summary["freellmapi"] = len(fl_models)
+
+    # Ollama
+    ol_models = h.get("ollama", {}).get("models") or []
+    if ol_models:
+        store.upsert_catalog_models("ollama", [{"model_id": m, "live": True} for m in ol_models])
+        summary["ollama"] = len(ol_models)
+
+    # DeepAI
+    da_info = h.get("deepai", {})
+    da_models = da_info.get("models") or []
+    if da_models:
+        paid = da_info.get("paid_theos_models") or {}
+        store.upsert_catalog_models(
+            "deepai",
+            [{"model_id": m, "live": da_info.get("status") == "healthy", "meta": {"theos": paid.get(m, 0)}} for m in da_models],
+        )
+        summary["deepai"] = len(da_models)
+
+    # Copilot
+    cp_models = h.get("copilot", {}).get("observed_models") or []
+    if cp_models:
+        store.upsert_catalog_models("copilot", [{"model_id": m, "live": True} for m in cp_models])
+        summary["copilot"] = len(cp_models)
+
+    # OpenCode live probe via `opencode models` when healthy
+    oc_info = h.get("opencode", {})
+    if oc_info.get("status") == "healthy":
+        rt = _resolve_opencode_runtime()
+        discovered_oc: list[str] = []
+        try:
+            cmd = (
+                ["wsl", "-d", rt["distro"], "--", rt["bin"], "models"]
+                if rt["mode"] == "wsl"
+                else [rt["bin"], "models"]
+            )
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6.0)
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    tok = line.strip().split()[0] if line.strip() else ""
+                    if tok.startswith("opencode/"):
+                        discovered_oc.append(tok)
+        except Exception:
+            pass
+        if discovered_oc:
+            store.upsert_catalog_models("opencode", [{"model_id": m, "live": True} for m in discovered_oc])
+            summary["opencode"] = len(discovered_oc)
+
+    return {
+        "ok": True,
+        "discovered_counts": summary,
+        "catalog": store.list_catalog(),
+        "brain_profiles": get_brain_profiles(),
+    }
+
+
+def get_live_models(engine: str | None = None) -> list[dict[str, Any]]:
+    return get_store().list_catalog(engine=engine, live_only=True)
 
 
 # ---------------------------------------------------------------------------
@@ -678,7 +1124,6 @@ def ask_opencode(
     if "/" not in chosen_model:
         chosen_model = f"opencode/{chosen_model}"
 
-    # --auto approves edits autonomously: only with explicit agentic consent.
     run_args = [rt["bin"], "run", "--model", chosen_model]
     if agentic:
         run_args.append("--auto")
@@ -700,6 +1145,8 @@ def ask_opencode(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout + 15,
     )
     text_parts: list[str] = []
@@ -744,11 +1191,11 @@ def ask_opencode(
 def ask_copilot(
     prompt: str, model: str | None, workdir: str, *, agentic: bool = False, timeout: float = 120.0
 ) -> dict[str, Any]:
-    bin_path = _resolve_copilot_bin()
-    if not bin_path:
+    cmd_prefix = _resolve_copilot_cmd()
+    if not cmd_prefix:
         raise RuntimeError("copilot CLI not found")
     cmd = [
-        bin_path, "-p", prompt, "--output-format", "json",
+        *cmd_prefix, "-p", prompt, "--output-format", "json",
         "--no-auto-update", "--no-color", "--no-ask-user", "-C", str(workdir),
     ]
     if model:
@@ -758,11 +1205,22 @@ def ask_copilot(
     else:
         cmd.extend(["--disable-builtin-mcps", "--no-custom-instructions"])
 
-    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout + 15)
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout + 15,
+    )
     session_id: str | None = None
     resolved_model: str | None = None
+    available_models: list[str] = []
     final_texts: list[str] = []
     all_texts: list[str] = []
+    usage: dict[str, Any] = {}
+    accounting: dict[str, Any] = {}
     errors: list[str] = []
     for raw_line in proc.stdout.splitlines():
         line = raw_line.strip()
@@ -778,6 +1236,10 @@ def ask_copilot(
             session_id = data.get("sessionId") or session_id
         elif ev_type == "session.auto_mode_resolved":
             resolved_model = data.get("chosenModel") or resolved_model
+            if isinstance(data.get("availableModels"), list):
+                available_models = data["availableModels"]
+        elif ev_type == "session.model_change" and not resolved_model:
+            resolved_model = data.get("newModel")
         elif ev_type == "assistant.message":
             resolved_model = data.get("model") or resolved_model
             content = data.get("content")
@@ -785,8 +1247,29 @@ def ask_copilot(
                 all_texts.append(content.strip())
                 if data.get("phase") == "final_answer":
                     final_texts.append(content.strip())
-        elif ev_type == "error":
-            errors.append(str(data.get("message") or ev))
+        elif ev_type == "session.usage_record" and isinstance(data.get("usage"), dict):
+            usage = data["usage"]
+        elif ev_type == "session.shutdown":
+            accounting = data["accountingSnapshot"] if isinstance(data.get("accountingSnapshot"), dict) else data
+        elif ev_type in ("error", "session.error"):
+            errors.append(str(data.get("message") or data or ev))
+
+    if session_id and (not usage or not accounting):
+        ev_file = pathlib.Path.home() / ".copilot" / "session-state" / session_id / "events.jsonl"
+        if ev_file.exists():
+            try:
+                for raw_line in ev_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not raw_line.startswith("{"):
+                        continue
+                    ev = json.loads(raw_line)
+                    ev_type = ev.get("type")
+                    data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+                    if ev_type == "session.usage_record" and not usage and isinstance(data.get("usage"), dict):
+                        usage = data["usage"]
+                    elif ev_type == "session.shutdown" and not accounting:
+                        accounting = data["accountingSnapshot"] if isinstance(data.get("accountingSnapshot"), dict) else data
+            except Exception:
+                pass
 
     text = "\n".join(final_texts) if final_texts else (all_texts[-1] if all_texts else "")
     if proc.returncode != 0 or errors or not text:
@@ -798,6 +1281,10 @@ def ask_copilot(
         "mode": "agentic" if agentic else "non-interactive",
         "model": resolved_model or model or "auto",
         "session_id": session_id,
+        "cost": accounting.get("totalPremiumRequestCost", usage.get("cost")),
+        "duration_ms": accounting.get("totalApiDurationMs", usage.get("duration")),
+        "tokens": accounting.get("tokenDetails") or usage,
+        "available_models": available_models,
         "text": text,
     }
 
@@ -829,6 +1316,111 @@ def ask_freellmapi(prompt: str, model: str | None, timeout: float = 90.0, task: 
     }
 
 
+def ask_deepai_http(prompt: str, model: str | None, timeout: float = 90.0) -> dict[str, Any]:
+    cfg = _select_live_deepai()
+    if not cfg or not cfg.get("reachable") or not cfg.get("_api_key"):
+        raise RuntimeError("DeepAI Code live proxy is unreachable or missing apiKey")
+    chosen_model = (model or "glm-5.3-flash").removeprefix("deepai/")
+    sid = str(uuid.uuid4())
+    headers = {
+        "Authorization": f"Bearer {cfg['_api_key']}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "pi (linux; x64)",
+        "session_id": sid,
+        "x-client-request-id": sid,
+        "x-session-affinity": sid,
+    }
+    payload = {
+        "model": chosen_model,
+        "messages": [
+            {"role": "system", "content": "You are a concise, accurate engineering assistant."},
+            {"role": "user", "content": [{"type": "text", "text": prompt}]},
+        ],
+        "stream": True,
+    }
+    req = urllib.request.Request(
+        f"{cfg['base_url']}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    resp = _http_opener().open(req, timeout=timeout)
+    deadline = time.time() + timeout
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    resolved_model = chosen_model
+    usage: dict[str, Any] = {}
+    try:
+        for raw_line in resp:
+            if time.time() > deadline:
+                raise TimeoutError("DeepAI SSE stream exceeded total deadline")
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            chunk_str = line[5:].strip()
+            if chunk_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(chunk_str)
+            except json.JSONDecodeError:
+                continue
+            if chunk.get("model"):
+                resolved_model = chunk["model"]
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            for choice in chunk.get("choices", []):
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    content_parts.append(delta["content"])
+                elif delta.get("reasoning"):
+                    reasoning_parts.append(delta["reasoning"])
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    text = "".join(content_parts).strip() or "".join(reasoning_parts).strip()
+    if not text:
+        raise RuntimeError("DeepAI returned empty SSE stream")
+    return {
+        "ok": True,
+        "engine": "deepai",
+        "mode": "http-sse",
+        "base_url": cfg["base_url"],
+        "model": resolved_model,
+        "text": text,
+        "usage": usage,
+    }
+
+
+def ask_deepai_agentic(prompt: str, model: str | None, workdir: str, timeout: float = 180.0) -> dict[str, Any]:
+    cfg = _select_live_deepai()
+    if not cfg or not cfg.get("reachable"):
+        raise RuntimeError("DeepAI Code live proxy is unreachable")
+    chosen_model = (model or "glm-5.3-flash").removeprefix("deepai/")
+    agent_dir = str(pathlib.Path(cfg["path"]).parent)
+    pi_args = ["pi", "--provider", "deepai", "--model", chosen_model, "--no-session", "--print", prompt]
+    wsl_bin = shutil.which("wsl")
+    pi_native = shutil.which("pi")
+    if wsl_bin and os.name == "nt":
+        cmd = [
+            wsl_bin, "-d", _wsl_distro(), "--cd", _win_to_wsl_path(workdir), "-e",
+            "timeout", "--signal=TERM", "--kill-after=5s", f"{int(timeout)}s",
+            "env", f"PI_CODING_AGENT_DIR={_win_to_wsl_path(agent_dir)}", *pi_args,
+        ]
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout + 15)
+    elif pi_native:
+        env = dict(os.environ, PI_CODING_AGENT_DIR=agent_dir)
+        proc = subprocess.run([pi_native, *pi_args[1:]], cwd=str(workdir), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout + 15)
+    else:
+        raise RuntimeError("pi CLI not found and wsl unavailable")
+    text = proc.stdout.strip()
+    if proc.returncode != 0 or not text:
+        raise RuntimeError(f"pi exited {proc.returncode}: {proc.stderr.strip()[:300]}")
+    return {"ok": True, "engine": "deepai", "mode": "pi-cli", "model": chosen_model, "text": text}
+
+
 def ask_ollama(prompt: str, model: str | None, timeout: float = 120.0) -> dict[str, Any]:
     health = check_ollama_health()
     if health.get("status") != "healthy" or not health.get("models"):
@@ -849,20 +1441,53 @@ def ask_ollama(prompt: str, model: str | None, timeout: float = 120.0) -> dict[s
     return {"ok": True, "engine": "ollama", "model": chosen, "text": content}
 
 
-def _models_for_engine(eng: str, requested_model: str | None, failover: bool, task: str = "code") -> list[str | None]:
+def _models_for_engine(
+    eng: str,
+    requested_model: str | None,
+    failover: bool,
+    task: str = "code",
+    *,
+    respect_cooldowns: bool = True,
+) -> list[str | None]:
     if not failover:
         return [requested_model]
     if eng == "opencode":
         ladder: list[str | None] = list(OPENCODE_TASK_LADDERS.get(task, OPENCODE_TASK_LADDERS["code"]))
     elif eng == "copilot":
         ladder = list(COPILOT_MODEL_FALLBACKS)
+    elif eng == "freellmapi":
+        ladder = list(FREELLMAPI_TASK_LADDERS.get(task, FREELLMAPI_TASK_LADDERS["code"]))
+    elif eng == "deepai":
+        ladder = list(DEEPAI_TASK_LADDERS.get(task, DEEPAI_TASK_LADDERS["code"]))
     else:
         return [requested_model]
+
+    # Merge dynamically discovered live catalog models so newly added models are automatically usable.
+    try:
+        live_rows = get_store().list_catalog(engine=eng, live_only=True)
+        for row in live_rows:
+            mid = row.get("model_id")
+            if mid and mid not in ladder and not str(mid).startswith(("freellmapi/", "freemodel/")):
+                ladder.append(str(mid))
+    except Exception:
+        pass
+
     out: list[str | None] = [requested_model] if requested_model else []
     for c in ladder:
         if c not in out:
             out.append(c)
+
+    if respect_cooldowns and len(out) > 1:
+        store = get_store()
+        ready = [m for m in out if m is None or not store.is_model_on_cooldown(eng, str(m))]
+        if ready:
+            return ready
     return out
+
+
+def _is_rate_limit_error(err_str: str) -> bool:
+    low = err_str.lower()
+    return any(tok in low for tok in ("429", "rate limit", "too many requests", "quota", "capacity"))
 
 
 def dispatch_ask(
@@ -874,39 +1499,49 @@ def dispatch_ask(
     agentic: bool = False,
     failover: bool = True,
     timeout: float = 120.0,
-    task: str = "code",
+    task: str = "auto",
     allow_cross_engine_failover: bool = False,
+    no_freellmapi: bool = False,
     budget_s: float | None = None,
 ) -> dict[str, Any]:
     attempts: list[dict[str, str]] = []
     run_id = uuid.uuid4().hex[:8]
     started_ts = time.time()
     preview = _preview(prompt)
+    resolved_task = classify_task(prompt, agentic=agentic) if task == "auto" else task
+
     if budget_s is None:
-        env_budget = os.environ.get("HARNESSXGATE_ASK_BUDGET_S", "")
+        env_budget = os.environ.get("HARNESSXGATE_ASK_BUDGET_S") or os.environ.get("FLEET_ASK_BUDGET_S") or ""
         try:
             budget_s = float(env_budget) if env_budget else min(max(timeout * 4, timeout + 60), 900.0)
         except ValueError:
             budget_s = min(max(timeout * 4, timeout + 60), 900.0)
 
     if engine == "auto":
-        order = ["opencode", "copilot", "freellmapi", "ollama"]
+        order = ["opencode", "copilot", "freellmapi", "deepai", "ollama"]
     else:
-        # Explicit engine means explicit: failover walks that engine's model
-        # ladder only, unless the caller opts into cross-engine failover.
         order = [engine]
         if failover and allow_cross_engine_failover:
             for fb in ("freellmapi", "ollama"):
                 if fb not in order:
                     order.append(fb)
+    if no_freellmapi:
+        order = [e for e in order if e != "freellmapi"]
 
-    _emit_event(f"[{run_id}] START task={task} engine={engine} agentic={agentic} :: {preview}")
+    _emit_event(
+        f"[{run_id}] START task={resolved_task}"
+        + (f"(from={task})" if task != resolved_task else "")
+        + f" engine={engine} agentic={agentic} no_freellmapi={no_freellmapi} :: {preview}"
+    )
     deadline_hit = False
     for idx, eng in enumerate(order):
         if deadline_hit:
             break
         req_model = model if idx == 0 else None
-        for use_model in _models_for_engine(eng, req_model, failover, task=task):
+        candidates = _models_for_engine(eng, req_model, failover, task=resolved_task)
+        if no_freellmapi:
+            candidates = [m for m in candidates if not (isinstance(m, str) and m.startswith("freellmapi/"))]
+        for use_model in candidates:
             if time.time() - started_ts > budget_s:
                 attempts.append({"engine": eng, "model": str(use_model or "default"), "error": f"overall deadline exceeded ({budget_s:.0f}s budget)"})
                 _emit_event(f"[{run_id}] DEADLINE budget={budget_s:.0f}s")
@@ -918,7 +1553,8 @@ def dispatch_ask(
                 {
                     "engine": eng,
                     "model": model_label,
-                    "task": task,
+                    "task": resolved_task,
+                    "route": model_label,
                     "agentic": agentic,
                     "workdir": str(workdir),
                     "started_ts": started_ts,
@@ -933,7 +1569,13 @@ def dispatch_ask(
                 elif eng == "copilot":
                     res = ask_copilot(prompt, use_model, workdir, agentic=agentic, timeout=timeout)
                 elif eng == "freellmapi":
-                    res = ask_freellmapi(prompt, use_model, timeout=timeout, task=task)
+                    res = ask_freellmapi(prompt, use_model, timeout=timeout, task=resolved_task)
+                elif eng == "deepai":
+                    res = (
+                        ask_deepai_agentic(prompt, use_model, workdir, timeout=timeout)
+                        if agentic
+                        else ask_deepai_http(prompt, use_model, timeout=timeout)
+                    )
                 elif eng == "ollama":
                     res = ask_ollama(prompt, use_model, timeout=timeout)
                 else:
@@ -941,6 +1583,8 @@ def dispatch_ask(
                 elapsed = round(time.time() - started_ts, 2)
                 res["run_id"] = run_id
                 res["elapsed_s"] = elapsed
+                res["routed_task"] = resolved_task
+                res["routed_route"] = model_label
                 if attempts:
                     res["failover_from"] = attempts
                 _update_run_state(
@@ -951,7 +1595,8 @@ def dispatch_ask(
                         "ok": True,
                         "engine": res.get("engine", eng),
                         "model": res.get("model", model_label),
-                        "task": task,
+                        "task": resolved_task,
+                        "route": model_label,
                         "elapsed_s": elapsed,
                         "failovers": len(attempts),
                         "prompt_preview": preview,
@@ -964,7 +1609,15 @@ def dispatch_ask(
                 err_str = str(exc)
                 attempts.append({"engine": eng, "model": model_label, "error": err_str})
                 _emit_event(f"[{run_id}] FAILOVER engine={eng} model={model_label} err={err_str[:120]}")
-                if any(tok in err_str.lower() for tok in ("unreachable", "missing apikey", "not found", "connection refused", "timed out", "timeoutexpired")):
+                if _is_rate_limit_error(err_str) and use_model:
+                    try:
+                        get_store().set_model_cooldown(eng, str(use_model), 120.0, err_str)
+                    except Exception:
+                        pass
+                if any(
+                    tok in err_str.lower()
+                    for tok in ("unreachable", "missing apikey", "not found", "connection refused", "winerror 10061", "timed out", "timeoutexpired", "deadline")
+                ):
                     break
 
     elapsed = round(time.time() - started_ts, 2)
@@ -976,7 +1629,8 @@ def dispatch_ask(
             "ok": False,
             "engine": engine,
             "model": model or "auto",
-            "task": task,
+            "task": resolved_task,
+            "route": model or "auto",
             "elapsed_s": elapsed,
             "failovers": len(attempts),
             "prompt_preview": preview,
@@ -984,54 +1638,170 @@ def dispatch_ask(
         },
     )
     _emit_event(f"[{run_id}] ERROR engine={engine} elapsed={elapsed}s")
-    return {"ok": False, "run_id": run_id, "elapsed_s": elapsed, "engine": engine, "attempts": attempts}
+    return {"ok": False, "run_id": run_id, "elapsed_s": elapsed, "engine": engine, "routed_task": resolved_task, "attempts": attempts}
+
+
+def dispatch_brain(
+    profile_name: str,
+    prompt: str,
+    *,
+    workdir: str = ".",
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Dispatch a Tier-1 Brain request using a named profile (e.g., `neon`, `sonnet_med`)."""
+    profiles = get_brain_profiles()
+    prof = profiles.get(profile_name) or DEFAULT_BRAIN_PROFILES["neon"]
+    res = dispatch_ask(
+        prompt=prompt,
+        engine=str(prof.get("engine") or "auto"),
+        model=prof.get("model"),
+        workdir=workdir,
+        agentic=False,
+        failover=True,
+        allow_cross_engine_failover=(str(prof.get("engine") or "auto") == "auto"),
+        timeout=timeout,
+        task=str(prof.get("task") or "deep"),
+    )
+    res["brain_profile"] = profile_name
+    res["brain_family"] = prof.get("family", "unknown")
+    return res
 
 
 # ---------------------------------------------------------------------------
-# Sessions Inspection
+# Detailed Sessions Inspection (OpenCode, Copilot CLI, DeepAI Code)
 # ---------------------------------------------------------------------------
 
-def list_sessions(engine: str = "all", limit: int = 10) -> dict[str, Any]:
+def list_opencode_sessions(limit: int = 10, session_id: str | None = None) -> dict[str, Any]:
+    rt = _resolve_opencode_runtime()
+    auth_hdr = _get_opencode_service_auth(rt)
+    base_url = rt.get("url") or os.environ.get("OPENCODE_URL") or "http://127.0.0.1:49374"
+    if not auth_hdr:
+        return {"ok": False, "error": "OpenCode daemon unavailable"}
+    headers = {"Authorization": auth_hdr, "Accept": "application/json"}
+    try:
+        if session_id:
+            sid = urllib.parse.quote(str(session_id), safe="")
+            _, detail = _http_json(f"{base_url}/api/session/{sid}", headers=headers, timeout=5.0)
+            _, msgs = _http_json(f"{base_url}/api/session/{sid}/message?limit={limit}", headers=headers, timeout=5.0)
+            return {"ok": True, "session": detail.get("data", detail), "messages": msgs.get("data", [])}
+        _, data = _http_json(f"{base_url}/api/session?limit={limit}", headers=headers, timeout=5.0)
+        rows = data.get("data", []) if isinstance(data, dict) else []
+        summary = [
+            {
+                "id": r.get("id"),
+                "title": r.get("title"),
+                "agent": r.get("agent"),
+                "model": f"{(r.get('model') or {}).get('providerID')}/{(r.get('model') or {}).get('id')}",
+                "outcome": r.get("outcome"),
+                "cost": r.get("cost"),
+                "tokens": r.get("tokens"),
+                "directory": (r.get("location") or {}).get("directory"),
+            }
+            for r in rows[:limit]
+        ]
+        return {"ok": True, "count": len(summary), "sessions": summary}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def list_deepai_sessions(limit: int = 10, session_id: str | None = None) -> dict[str, Any]:
+    home = pathlib.Path.home()
+    wsl_h = _wsl_home()
+    roots = [
+        home / ".deepai-code" / "userdata" / "deepai" / "pi" / "deepai" / "sessions",
+        pathlib.Path(wsl_h) / ".deepai-code/userdata/deepai/pi/deepai/sessions",
+        pathlib.Path(wsl_h) / ".config/deepai-pi/sessions",
+    ]
+    items: list[dict[str, Any]] = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for fp in root.rglob("*.jsonl"):
+            if session_id and session_id not in fp.name:
+                continue
+            try:
+                stat = fp.stat()
+                with fp.open("r", encoding="utf-8", errors="replace") as fh:
+                    first_line = fh.readline().strip()
+                meta = json.loads(first_line) if first_line.startswith("{") else {}
+                items.append({
+                    "id": meta.get("id") or fp.stem,
+                    "source": str(root),
+                    "file": str(fp),
+                    "cwd": meta.get("cwd"),
+                    "timestamp": meta.get("timestamp"),
+                    "size_bytes": stat.st_size,
+                    "mtime": stat.st_mtime,
+                })
+            except Exception:
+                continue
+    items.sort(key=lambda x: x.get("mtime", 0), reverse=True)
+    for it in items:
+        it.pop("mtime", None)
+    out: dict[str, Any] = {"ok": True, "count": len(items[:limit]), "sessions": items[:limit]}
+    if session_id and items:
+        tail_lines = pathlib.Path(items[0]["file"]).read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+        recs = []
+        for ln in tail_lines:
+            if ln.startswith("{"):
+                try:
+                    recs.append(json.loads(ln))
+                    continue
+                except Exception:
+                    pass
+            recs.append(ln)
+        out["tail_records"] = recs
+    return out
+
+
+def list_copilot_sessions(limit: int = 10, session_id: str | None = None) -> dict[str, Any]:
+    db_path = pathlib.Path.home() / ".copilot" / "session-store.db"
+    if not db_path.exists():
+        return {"ok": False, "error": "Copilot session DB not found"}
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            if session_id:
+                sess = con.execute(
+                    "SELECT id, cwd, repository, branch, summary, created_at, updated_at FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+                turns = con.execute(
+                    "SELECT turn_index, user_message, assistant_response, timestamp FROM turns WHERE session_id = ? ORDER BY turn_index DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+                return {
+                    "ok": True,
+                    "session": dict(sess) if sess else None,
+                    "turns": [dict(r) for r in reversed(turns)],
+                }
+            rows = con.execute(
+                """
+                SELECT s.id, s.cwd, s.branch, s.summary, s.created_at, s.updated_at,
+                       (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
+                       (SELECT GROUP_CONCAT(DISTINCT u.model)
+                        FROM assistant_usage_events u WHERE u.session_id = s.id) AS models
+                FROM sessions s
+                ORDER BY s.updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            items = [dict(r) for r in rows]
+            return {"ok": True, "count": len(items), "sessions": items}
+        finally:
+            con.close()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def list_sessions(engine: str = "all", limit: int = 10, session_id: str | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if engine in ("all", "opencode"):
-        rt = _resolve_opencode_runtime()
-        auth_hdr = _get_opencode_service_auth(rt)
-        if auth_hdr and rt.get("url"):
-            try:
-                _, data = _http_json(
-                    f"{rt['url']}/api/session?limit={limit}",
-                    headers={"Authorization": auth_hdr, "Accept": "application/json"},
-                    timeout=4.0,
-                )
-                rows = data.get("data", []) if isinstance(data, dict) else []
-                out["opencode"] = {
-                    "ok": True,
-                    "sessions": [
-                        {"id": r.get("id"), "title": r.get("title"), "outcome": r.get("outcome")}
-                        for r in rows[:limit]
-                    ],
-                }
-            except Exception as exc:
-                out["opencode"] = {"ok": False, "error": str(exc)}
-        else:
-            out["opencode"] = {"ok": False, "error": "OpenCode daemon unavailable"}
-
+        out["opencode"] = list_opencode_sessions(limit=limit, session_id=session_id)
     if engine in ("all", "copilot"):
-        db_path = pathlib.Path.home() / ".copilot" / "session-store.db"
-        if db_path.exists():
-            try:
-                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-                con.row_factory = sqlite3.Row
-                try:
-                    rows = con.execute(
-                        "SELECT id, cwd, summary, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?",
-                        (limit,),
-                    ).fetchall()
-                    out["copilot"] = {"ok": True, "sessions": [dict(r) for r in rows]}
-                finally:
-                    con.close()
-            except Exception as exc:
-                out["copilot"] = {"ok": False, "error": str(exc)}
-        else:
-            out["copilot"] = {"ok": False, "error": "Copilot session DB not found"}
+        out["copilot"] = list_copilot_sessions(limit=limit, session_id=session_id)
+    if engine in ("all", "deepai"):
+        out["deepai"] = list_deepai_sessions(limit=limit, session_id=session_id)
     return out

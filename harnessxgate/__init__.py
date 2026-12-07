@@ -1,3 +1,18 @@
-"""HarnessXGate — Zero-dependency multi-engine free AI router, live dashboard, and MCP server."""
+"""HarnessXGate v2 — Unified Autonomous Project Maker & AI Command Center."""
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
+
+__all__ = [
+    "__version__",
+    "cli",
+    "command_center",
+    "context_seeder",
+    "dashboard",
+    "mcp_server",
+    "router",
+    "sandbox",
+    "skills",
+    "store",
+    "team",
+    "watch",
+]

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harnessxgate"
-version = "1.0.0"
-description = "One-command free AI router, live web dashboard, and MCP server unifying OpenCode, GitHub Copilot CLI, FreeLLMAPI, and Ollama with automatic model & engine failover."
+version = "2.0.0"
+description = "Unified Autonomous Project Maker, Multi-Engine AI Fleet Router, ECC Skill Orchestrator & Read-Only AI Command Center."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
