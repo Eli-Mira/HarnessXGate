@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
-"""HarnessXGate Live Web Dashboard — Python stdlib only, zero external assets, beginner-friendly."""
+"""HarnessXGate v2 Unified Command Center Dashboard & Standalone App Server (stdlib only)."""
 
 from __future__ import annotations
 
 import http.server
 import json
 import os
-import pathlib
 import secrets
 import threading
 import time
 import urllib.parse
 from typing import Any
 
-from harnessxgate import __version__, router
+from harnessxgate import __version__, command_center, router, skills
 
 _HEALTH_LOCK = threading.Lock()
 _health_cache: dict[str, Any] = {"t": 0.0, "data": None}
 MAX_POST_BYTES = 262_144  # 256 KiB
-# Per-run POST token (set by run_server). None = disabled (unit tests, direct handler use).
 _RUN_TOKEN: str | None = None
 
 
@@ -37,7 +35,7 @@ def get_health(*, force: bool = False) -> dict[str, Any]:
             return _health_cache["data"]
     try:
         data = router.check_all_health()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         data = {"error": str(exc)}
     with _HEALTH_LOCK:
         _health_cache["t"] = time.time()
@@ -45,12 +43,28 @@ def get_health(*, force: bool = False) -> dict[str, Any]:
     return data
 
 
+MANIFEST_JSON = json.dumps(
+    {
+        "name": "HarnessXGate Command Center",
+        "short_name": "HarnessXGate",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#0b0b0c",
+        "theme_color": "#0f0f11",
+        "description": "Unified Autonomous Project Maker, Multi-Engine AI Router & Read-Only AI Command Center",
+    },
+    indent=2,
+)
+
+
 HTML = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HarnessXGate · Free AI Fleet Dashboard</title>
+<meta name="theme-color" content="#0f0f11">
+<link rel="manifest" href="/manifest.json">
+<title>HarnessXGate · Autonomous AI Command Center</title>
 <style>
   :root{
     --bg:#0b0b0c;--panel:#141416;--panel2:#1b1b1f;--line:#27272c;--fg:#eceae6;--muted:#94908a;
@@ -62,9 +76,9 @@ HTML = r"""<!doctype html>
   body{margin:0;background:var(--bg);color:var(--fg);
        font:14px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
   header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;
-         padding:20px 28px;border-bottom:1px solid var(--line);background:#0f0f11;position:sticky;top:0;z-index:5}
+         padding:18px 28px;border-bottom:1px solid var(--line);background:#0f0f11;position:sticky;top:0;z-index:5}
   .brand{display:flex;align-items:baseline;gap:12px}
-  h1{margin:0;font:600 24px/1.1 Georgia,"Times New Roman",serif;letter-spacing:.3px;color:var(--fg)}
+  h1{margin:0;font:600 22px/1.1 Georgia,"Times New Roman",serif;letter-spacing:.3px;color:var(--fg)}
   .ver{font-size:11px;padding:2px 8px;border-radius:99px;background:var(--gold-soft);color:var(--gold);font-weight:600}
   .tag{color:var(--muted);font-size:12px}
   .actions{display:flex;gap:8px;flex-wrap:wrap}
@@ -74,11 +88,11 @@ HTML = r"""<!doctype html>
   button.primary{background:var(--gold);color:#141210;border-color:var(--gold);font-weight:600}
   button.primary:hover{filter:brightness(1.08);color:#141210}
   button:disabled{opacity:.5;cursor:not-allowed}
-  main{padding:22px 28px 64px;max-width:1200px;margin:0 auto}
-  .section-head{display:flex;align-items:center;justify-content:space-between;margin:26px 0 10px}
+  main{padding:22px 28px 64px;max-width:1240px;margin:0 auto}
+  .section-head{display:flex;align-items:center;justify-content:space-between;margin:24px 0 10px}
   h2{font:600 12px/1.2 inherit;letter-spacing:1.5px;text-transform:uppercase;color:var(--gold);margin:0}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:15px 17px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px}
   .card .top{display:flex;align-items:center;justify-content:space-between;gap:8px}
   .card .name{font-size:12px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);font-weight:600}
   .badge{font-size:11px;padding:2px 8px;border-radius:99px;font-weight:600;white-space:nowrap}
@@ -86,7 +100,7 @@ HTML = r"""<!doctype html>
   .badge.warn{background:var(--amber-soft);color:var(--amber)}
   .badge.err{background:var(--red-soft);color:var(--red)}
   .badge.muted{background:#222227;color:var(--muted)}
-  .card .status{margin-top:8px;font-size:18px;font-weight:600;color:var(--fg)}
+  .card .status{margin-top:6px;font-size:18px;font-weight:600;color:var(--fg)}
   .card .meta{margin-top:5px;font-size:12px;color:var(--muted);word-break:break-word}
   .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);margin-right:7px;vertical-align:middle}
   .dot.on{background:var(--green);box-shadow:0 0 8px var(--green)}
@@ -109,7 +123,7 @@ HTML = r"""<!doctype html>
   .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
   #events{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
           padding:12px 14px;font:12px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace;
-          color:#c2bdb6;max-height:280px;overflow:auto;white-space:pre-wrap}
+          color:#c2bdb6;max-height:260px;overflow:auto;white-space:pre-wrap}
   .empty{color:var(--muted);font-style:italic}
   .guide{display:none;margin-top:14px;background:var(--panel);border:1px solid var(--gold);border-radius:var(--radius);padding:16px 18px}
   .guide.open{display:block}
@@ -123,10 +137,11 @@ HTML = r"""<!doctype html>
   <div class="brand">
     <h1>HarnessXGate</h1>
     <span class="ver">v__VERSION__</span>
-    <span class="tag">Free AI Multi-Engine Router · <span id="clock">—</span></span>
+    <span class="tag">Unified AI Command Center · <span id="clock">—</span></span>
   </div>
   <div class="actions">
     <button id="btn-refresh" onclick="refresh(true)">Refresh Engines</button>
+    <button id="btn-catalog" onclick="refreshCatalog()">Sync Live Models</button>
     <button onclick="toggleGuide()">Setup &amp; MCP Guide</button>
   </div>
 </header>
@@ -134,11 +149,10 @@ HTML = r"""<!doctype html>
 <main>
   <div class="guide" id="guide">
     <div class="section-head" style="margin-top:0">
-      <h2>Beginner Setup &amp; Connect Your AI App (MCP)</h2>
+      <h2>Unified Setup &amp; MCP Connection</h2>
       <button onclick="toggleGuide()">Close</button>
     </div>
-    <p class="tag" style="margin-top:0">HarnessXGate automatically rotates across whichever free AI engines you have installed. You only need ONE working engine to start.</p>
-    <strong>1. Connect to Antigravity / Claude / Cursor / Hermes (MCP):</strong>
+    <p class="tag" style="margin-top:0">Launch standalone desktop app window anytime with <code>hxg app</code> (~20 MB footprint, zero Electron overhead).</p>
     <pre class="code" id="mcp-cmd">agy mcp add harnessxgate hxg mcp</pre>
     <button onclick="copyText('mcp-cmd', this)">Copy Antigravity Command</button>
     <pre class="code" id="mcp-json">{
@@ -150,21 +164,21 @@ HTML = r"""<!doctype html>
   }
 }</pre>
     <button onclick="copyText('mcp-json', this)">Copy MCP JSON</button>
-    <p class="tag" style="margin-top:12px">Need a free engine? Install <b>OpenCode</b> (<code>curl -fsSL https://opencode.ai/install | bash</code>), <b>Ollama</b> (<code>https://ollama.com</code>), or run <code>hxg setup</code> to plug in any OpenAI-compatible free API key.</p>
   </div>
 
   <div class="section-head" style="margin-top:6px">
     <h2>Quick Ask (Auto-Failover Playground)</h2>
-    <span class="tag" id="ask-hint">Picks the best free engine automatically · Ctrl+Enter to run</span>
+    <span class="tag" id="ask-hint">5-engine failover + live cooldowns · Ctrl+Enter to run</span>
   </div>
   <div class="ask-box">
     <div class="ask-row">
       <label class="tag">Task:
         <select id="ask-task">
-          <option value="quick">Quick Answer (Fastest)</option>
-          <option value="code" selected>Coding &amp; Debugging</option>
-          <option value="deep">Deep Thinking</option>
-          <option value="review">Code Review</option>
+          <option value="auto" selected>Auto Classify</option>
+          <option value="quick">Quick Answer</option>
+          <option value="code">Coding &amp; Debugging</option>
+          <option value="deep">Deep Architecture</option>
+          <option value="review">Security &amp; Code Review</option>
         </select>
       </label>
       <label class="tag">Engine:
@@ -173,12 +187,13 @@ HTML = r"""<!doctype html>
           <option value="opencode">OpenCode</option>
           <option value="copilot">GitHub Copilot CLI</option>
           <option value="freellmapi">FreeLLMAPI / OpenAI API</option>
+          <option value="deepai">DeepAI Code</option>
           <option value="ollama">Ollama (Offline)</option>
         </select>
       </label>
       <button class="primary" id="btn-run" onclick="runPrompt()">Run Prompt</button>
     </div>
-    <textarea id="ask-prompt" placeholder="Ask anything or describe a coding task... (e.g., Write a Python function to parse CSV safely)"></textarea>
+    <textarea id="ask-prompt" placeholder="Ask anything or describe a coding task..."></textarea>
     <div class="reply-box" id="reply-box">
       <div class="reply-meta" id="reply-meta"></div>
       <div id="reply-text"></div>
@@ -186,14 +201,26 @@ HTML = r"""<!doctype html>
   </div>
 
   <div class="section-head">
-    <h2>AI Engines</h2>
+    <h2>AI Engines (5-Engine Fleet)</h2>
     <span class="tag" id="ready-count">checking…</span>
   </div>
   <div class="grid" id="engines"></div>
 
   <div class="section-head">
+    <h2>Autonomous Team &amp; Command Center HUD</h2>
+    <span class="tag" id="center-meta">SQLite WAL · Read-only board verification</span>
+  </div>
+  <div class="grid" id="center-cards"></div>
+
+  <div class="section-head">
+    <h2>Needs Eli ONLY — Escalation Inbox</h2>
+    <span class="tag" id="esc-count">0 open</span>
+  </div>
+  <div id="escalations-box" class="empty">No escalations awaiting human approval.</div>
+
+  <div class="section-head">
     <h2>Live Activity</h2>
-    <span class="tag">Updates every 1.5s</span>
+    <span class="tag">Updates every 2s</span>
   </div>
   <div class="grid" id="activity"></div>
   <div id="active-list" style="margin-top:10px"></div>
@@ -215,7 +242,7 @@ HTML = r"""<!doctype html>
   <div id="events" class="empty">loading…</div>
 </main>
 
-<footer>HarnessXGate v__VERSION__ · 100% local loopback (127.0.0.1) · Zero telemetry · MIT License</footer>
+<footer>HarnessXGate v__VERSION__ · 100% local loopback (127.0.0.1) · SQLite WAL · Zero telemetry · MIT License</footer>
 
 <script>
 const DASH_TOKEN = '__DASH_TOKEN__';
@@ -234,8 +261,7 @@ function statusBadge(st) {
 function toggleGuide() { $('guide').classList.toggle('open'); }
 
 function copyText(id, btn) {
-  const text = $(id).textContent;
-  navigator.clipboard.writeText(text).then(() => {
+  navigator.clipboard.writeText($(id).textContent).then(() => {
     const old = btn.textContent;
     btn.textContent = 'Copied!';
     setTimeout(() => btn.textContent = old, 1400);
@@ -247,12 +273,33 @@ async function get(path) {
   catch { return {}; }
 }
 
+async function refreshCatalog() {
+  const btn = $('btn-catalog');
+  btn.disabled = true; btn.textContent = 'Syncing…';
+  try {
+    await fetch('/api/catalog/refresh', {method: 'POST', headers: {'X-HarnessXGate-Token': DASH_TOKEN}});
+  } finally {
+    btn.disabled = false; btn.textContent = 'Sync Live Models';
+    refresh(false);
+  }
+}
+
+async function resolveEscalation(id) {
+  await fetch('/api/team/escalations/resolve', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-HarnessXGate-Token': DASH_TOKEN},
+    body: JSON.stringify({escalation_id: id, resolution: 'approved_by_operator'})
+  });
+  refresh(false);
+}
+
 async function refresh(forceHealth = false) {
   const btn = $('btn-refresh');
   if (forceHealth) { btn.disabled = true; btn.textContent = 'Checking…'; }
-  const [state, health] = await Promise.all([
+  const [state, health, center] = await Promise.all([
     get('/api/status'),
-    get(forceHealth ? '/api/health?force=1' : '/api/health')
+    get(forceHealth ? '/api/health?force=1' : '/api/health'),
+    get('/api/center')
   ]);
   if (forceHealth) { btn.disabled = false; btn.textContent = 'Refresh Engines'; }
   $('clock').textContent = new Date().toLocaleTimeString();
@@ -279,6 +326,45 @@ async function refresh(forceHealth = false) {
       }).join('')
     : `<div class="empty">Health unavailable</div>`;
 
+  const team = center.team || {};
+  const sk = center.skills || {};
+  const cat = center.catalog || {};
+  const ocq = center.opencode_qualification || {};
+  const sb = center.container_sandbox || {};
+  $('center-cards').innerHTML = `
+    <div class="card">
+      <div class="name">Autonomous Team</div>
+      <div class="status">${esc(team.project_count ?? 0)} projects · ${esc(team.mission_count ?? 0)} missions</div>
+      <div class="meta">Tier-1 Brains: Neon + Sonnet Med</div>
+    </div>
+    <div class="card">
+      <div class="name">ECC &amp; Skills Pack</div>
+      <div class="status">${esc(sk.agent_count ?? 0)} agents · ${esc(sk.skill_count ?? 0)} skills</div>
+      <div class="meta">${sk.ecc_mounted ? 'ECC mounted' : 'Local skills only'}</div>
+    </div>
+    <div class="card">
+      <div class="name">Live Model Catalog</div>
+      <div class="status">${esc(cat.live ?? 0)} live · ${esc(cat.on_cooldown ?? 0)} cooldown</div>
+      <div class="meta">Auto-discovered in SQLite WAL</div>
+    </div>
+    <div class="card">
+      <div class="name">Security &amp; Sandbox</div>
+      <div class="status">${ocq.qualified ? 'OC Qualified' : 'OC Canary Needed'}</div>
+      <div class="meta">Sandbox: ${esc(sb.available ? (sb.runtime || 'ready') : 'worktree-only')} · Boards RO: ${esc((center.boards || {}).readonly_verified)}</div>
+    </div>`;
+
+  const escs = team.escalations || [];
+  $('esc-count').textContent = `${escs.length} open`;
+  $('escalations-box').innerHTML = escs.length
+    ? `<table><thead><tr><th>ID</th><th>Category</th><th>Summary</th><th>Action</th></tr></thead><tbody>` +
+      escs.map(e => `<tr>
+        <td class="mono">${esc(e.id)}</td>
+        <td><span class="badge warn">${esc(e.category)}</span></td>
+        <td>${esc(e.summary)}</td>
+        <td><button data-resolve-esc="${esc(e.id)}" onclick="resolveEscalation(this.dataset.resolveEsc)">Mark Resolved</button></td>
+      </tr>`).join('') + `</tbody></table>`
+    : `<div class="empty">No escalations awaiting Eli — Tier-1 autonomous gates are green.</div>`;
+
   const byEng = Object.entries(state.by_engine || {}).map(([k, v]) => `${k}: ${v}`).join(' · ') || 'idle';
   $('activity').innerHTML = `
     <div class="card">
@@ -289,7 +375,7 @@ async function refresh(forceHealth = false) {
     <div class="card">
       <div class="name">Completed Runs</div>
       <div class="status">${esc((state.recent_runs || []).length)}</div>
-      <div class="meta">Stored locally in ~/.harnessxgate</div>
+      <div class="meta">SQLite WAL (~/.harnessxgate/fleet.db)</div>
     </div>`;
 
   const active = state.active_runs || [];
@@ -335,20 +421,15 @@ async function runPrompt() {
   const prompt = $('ask-prompt').value.trim();
   if (!prompt) return;
   const btn = $('btn-run');
-  btn.disabled = true;
-  btn.textContent = 'Running…';
+  btn.disabled = true; btn.textContent = 'Running…';
   $('reply-box').style.display = 'block';
-  $('reply-meta').textContent = 'Routing through HarnessXGate… (watch Live Activity below)';
+  $('reply-meta').textContent = 'Routing through HarnessXGate v2…';
   $('reply-text').textContent = '';
   try {
     const res = await fetch('/api/ask', {
       method: 'POST',
       headers: {'Content-Type': 'application/json', 'X-HarnessXGate-Token': DASH_TOKEN},
-      body: JSON.stringify({
-        prompt,
-        task: $('ask-task').value,
-        engine: $('ask-engine').value
-      })
+      body: JSON.stringify({prompt, task: $('ask-task').value, engine: $('ask-engine').value})
     });
     const data = await res.json();
     if (data.ok) {
@@ -356,15 +437,14 @@ async function runPrompt() {
       $('reply-meta').textContent = `Answered by ${data.engine} / ${data.model} in ${data.elapsed_s}s${fo}`;
       $('reply-text').textContent = data.text || '';
     } else {
-      $('reply-meta').textContent = `All engines failed (${data.elapsed_s || 0}s) — check Setup Guide`;
+      $('reply-meta').textContent = `All engines failed (${data.elapsed_s || 0}s)`;
       $('reply-text').textContent = JSON.stringify(data.attempts || data, null, 2);
     }
   } catch (err) {
     $('reply-meta').textContent = 'Request error';
     $('reply-text').textContent = String(err);
   } finally {
-    btn.disabled = false;
-    btn.textContent = 'Run Prompt';
+    btn.disabled = false; btn.textContent = 'Run Prompt';
     refresh(false);
   }
 }
@@ -379,7 +459,7 @@ $('ask-prompt').addEventListener('keydown', e => {
 });
 
 refresh(false);
-setInterval(() => refresh(false), 1500);
+setInterval(() => refresh(false), 2000);
 </script>
 </body>
 </html>
@@ -397,14 +477,44 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+        )
         self.end_headers()
         self.wfile.write(data)
+
+    def _read_json_body(self) -> dict[str, Any] | None:
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "application/json" not in ctype:
+            self._send('{"ok": false, "error": "Content-Type must be application/json"}', "application/json", status=415)
+            return None
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send('{"ok": false, "error": "Invalid Content-Length"}', "application/json", status=400)
+            return None
+        if length <= 0 or length > MAX_POST_BYTES:
+            self._send('{"ok": false, "error": "Invalid payload size"}', "application/json", status=400)
+            return None
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send('{"ok": false, "error": "Invalid JSON"}', "application/json", status=400)
+            return None
+        if not isinstance(body, dict):
+            self._send('{"ok": false, "error": "Expected JSON object"}', "application/json", status=400)
+            return None
+        return body
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
-        if path in ("/api/status", "/api/state"):
+        if path == "/manifest.json":
+            self._send(MANIFEST_JSON, "application/manifest+json")
+        elif path in ("/api/status", "/api/state"):
             self._send(json.dumps(router.get_fleet_status(events_limit=60), indent=2, ensure_ascii=False), "application/json")
         elif path == "/api/events":
             st = router.get_fleet_status(events_limit=120)
@@ -412,6 +522,28 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/health":
             force = qs.get("force", ["0"])[0] == "1"
             self._send(json.dumps(get_health(force=force), indent=2, ensure_ascii=False), "application/json")
+        elif path == "/api/catalog":
+            self._send(
+                json.dumps(
+                    {"ok": True, "catalog": router.get_store().list_catalog(), "brain_profiles": router.get_brain_profiles()},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                "application/json",
+            )
+        elif path == "/api/skills":
+            self._send(json.dumps(skills.SkillPackRegistry().summary(), indent=2, ensure_ascii=False), "application/json")
+        elif path == "/api/center":
+            snap = command_center.get_command_center_snapshot(check_readonly=True, include_health=False)
+            self._send(json.dumps(snap, indent=2, ensure_ascii=False), "application/json")
+        elif path == "/api/team/projects":
+            self._send(json.dumps({"ok": True, "projects": router.get_store().list_projects()}, indent=2, ensure_ascii=False), "application/json")
+        elif path == "/api/team/escalations":
+            status_f = qs.get("status", ["open"])[0]
+            self._send(
+                json.dumps({"ok": True, "escalations": router.get_store().list_escalations(status_f or None)}, indent=2, ensure_ascii=False),
+                "application/json",
+            )
         elif path.startswith("/api/"):
             self._send('{"error": "Not found"}', "application/json", status=404)
         else:
@@ -444,36 +576,41 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             router.clear_events()
             self._send('{"ok": true}', "application/json")
             return
+        if path == "/api/catalog/refresh":
+            if not self._post_guard_ok():
+                return
+            res = router.refresh_model_catalog()
+            self._send(json.dumps(res, ensure_ascii=False), "application/json")
+            return
+        if path == "/api/team/escalations/resolve":
+            if not self._post_guard_ok():
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            eid = str(body.get("escalation_id") or "").strip()
+            if not eid:
+                self._send('{"ok": false, "error": "escalation_id required"}', "application/json", status=400)
+                return
+            rec = router.get_store().resolve_escalation(eid, str(body.get("resolution") or "resolved"))
+            self._send(json.dumps({"ok": bool(rec), "escalation": rec}, ensure_ascii=False), "application/json")
+            return
         if path == "/api/ask":
             if not self._post_guard_ok():
                 return
-            ctype = (self.headers.get("Content-Type") or "").lower()
-            if "application/json" not in ctype:
-                self._send('{"ok": false, "error": "Content-Type must be application/json"}', "application/json", status=415)
-                return
-            try:
-                length = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
-                self._send('{"ok": false, "error": "Invalid Content-Length"}', "application/json", status=400)
-                return
-            if length <= 0 or length > MAX_POST_BYTES:
-                self._send('{"ok": false, "error": "Invalid payload size"}', "application/json", status=400)
-                return
-            try:
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-            except Exception:
-                self._send('{"ok": false, "error": "Invalid JSON"}', "application/json", status=400)
+            body = self._read_json_body()
+            if body is None:
                 return
             prompt = str(body.get("prompt", "")).strip()
             if not prompt:
                 self._send('{"ok": false, "error": "Prompt is required"}', "application/json", status=400)
                 return
             engine = str(body.get("engine", "auto"))
-            task = str(body.get("task", "code"))
-            if engine not in {"auto", "opencode", "copilot", "freellmapi", "ollama"}:
+            task = str(body.get("task", "auto"))
+            if engine not in {"auto", "opencode", "copilot", "freellmapi", "deepai", "ollama"}:
                 engine = "auto"
-            if task not in {"quick", "code", "deep", "review"}:
-                task = "code"
+            if task not in {"auto", "quick", "code", "deep", "review"}:
+                task = "auto"
             res = router.dispatch_ask(
                 prompt=prompt,
                 engine=engine,
@@ -492,7 +629,7 @@ def run_server(host: str = "127.0.0.1", port: int = 7878) -> int:
     global _RUN_TOKEN
     _RUN_TOKEN = os.environ.get("HARNESSXGATE_DASHBOARD_TOKEN", "").strip() or secrets.token_urlsafe(24)
     server = http.server.ThreadingHTTPServer((host, port), DashboardHandler)
-    print(f"HarnessXGate dashboard running at http://{host}:{port}  (Ctrl+C to stop)")
+    print(f"HarnessXGate v{__version__} Command Center running at http://{host}:{port}  (Ctrl+C to stop)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
