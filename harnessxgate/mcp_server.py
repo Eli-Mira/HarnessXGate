@@ -70,6 +70,10 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "fleet_status":
         return router.get_fleet_status(events_limit=int(args.get("events_limit", 20)))
     if name == "fleet_ask":
+        try:
+            req_timeout = float(args.get("timeout", 120.0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("timeout must be a number") from exc
         return router.dispatch_ask(
             prompt=str(args["prompt"]),
             engine=str(args.get("engine", "auto")),
@@ -77,7 +81,8 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             workdir=str(args.get("workdir", ".")),
             agentic=bool(args.get("agentic", False)),
             failover=True,
-            timeout=float(args.get("timeout", 120.0)),
+            allow_cross_engine_failover=str(args.get("engine", "auto")) == "auto",
+            timeout=min(max(req_timeout, 1.0), 600.0),
             task=str(args.get("task", "code")),
         )
     if name == "fleet_sessions":
@@ -100,18 +105,24 @@ def serve_stdio() -> int:
         except Exception as exc:
             _write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
             continue
+        if not isinstance(req, dict):
+            _write({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected object"}})
+            continue
         msg_id = req.get("id")
         method = req.get("method", "")
         params = req.get("params") or {}
+        if not isinstance(params, dict):
+            params = {}
         if method == "notifications/initialized" or msg_id is None:
             continue
         try:
             if method == "initialize":
+                client_ver = params.get("protocolVersion") if isinstance(params, dict) else None
                 _write({
                     "jsonrpc": "2.0",
                     "id": msg_id,
                     "result": {
-                        "protocolVersion": PROTOCOL_VERSION,
+                        "protocolVersion": client_ver if isinstance(client_ver, str) and client_ver else PROTOCOL_VERSION,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "harnessxgate", "version": __version__},
                     },

@@ -83,7 +83,11 @@ Add to your MCP config:
 
 ## Privacy & Safety
 - Runs **100% locally on `127.0.0.1`** — zero cloud telemetry, zero tracking.
-- API keys are read from environment variables or `~/.harnessxgate/.env` in memory only and never logged.
+- API keys are read from environment variables or `~/.harnessxgate/.env`; if you use `hxg setup`, the key is stored in `~/.harnessxgate/config.json` with owner-only (`0600`) permissions and entered via hidden input. Keys are never logged or printed. A generic `OPENAI_API_KEY` is never forwarded to your FreeLLMAPI/OpenAI-compatible endpoint.
+- Dashboard `POST` endpoints require a per-run token plus `application/json`, and reject non-loopback `Host` / cross-origin requests.
+- Prompt/reply previews in local state & logs are hashed by default; set `HARNESSXGATE_PERSIST_PREVIEW=1` to keep readable excerpts.
+- Non-agentic OpenCode calls never pass `--auto`; an explicitly chosen engine no longer silently falls through to a cloud engine.
+- See `docs/FLEET_ROUTER.md` for the standalone predecessor repo.
 
 ## License
 MIT — built by **EliLain**.

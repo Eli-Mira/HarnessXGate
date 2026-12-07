@@ -15,10 +15,13 @@ SECURITY:
 from __future__ import annotations
 
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import pathlib
 import platform
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -38,7 +41,63 @@ HOME_DIR = pathlib.Path(os.environ.get("HARNESSXGATE_HOME") or (pathlib.Path.hom
 STATE_PATH = HOME_DIR / "fleet_state.json"
 EVENTS_LOG_PATH = HOME_DIR / "fleet_events.log"
 CONFIG_PATH = HOME_DIR / "config.json"
-_STATE_LOCK = threading.Lock()
+_STATE_LOCK = threading.RLock()
+_LOCK_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def _state_file_lock():
+    """Cross-process lock (flock/msvcrt) + thread RLock. Nested calls in one thread are depth-counted."""
+    depth = getattr(_LOCK_LOCAL, "depth", 0)
+    if depth > 0:
+        _LOCK_LOCAL.depth = depth + 1
+        try:
+            yield
+        finally:
+            _LOCK_LOCAL.depth = depth
+        return
+    ensure_home()
+    lock_path = HOME_DIR / "fleet_state.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    _LOCK_LOCAL.depth = 1
+    try:
+        if os.name == "nt":  # pragma: no cover - exercised on Windows hosts
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        with _STATE_LOCK:
+            yield
+    finally:
+        _LOCK_LOCAL.depth = 0
+        try:
+            if os.name == "nt":  # pragma: no cover
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        os.close(fd)
+
+
+def _unique_tmp(path: pathlib.Path) -> pathlib.Path:
+    return path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+
+
+def _preview(text: str, limit: int = 100) -> str:
+    """Persisted preview: hashed by default; plain excerpt only with HARNESSXGATE_PERSIST_PREVIEW=1."""
+    norm = " ".join(str(text).strip().split())
+    if os.environ.get("HARNESSXGATE_PERSIST_PREVIEW") == "1":
+        return norm[:limit]
+    digest = hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"[redacted:{digest} {len(norm)} chars]"
 
 OPENCODE_TASK_LADDERS: dict[str, list[str]] = {
     "quick": [
@@ -47,7 +106,6 @@ OPENCODE_TASK_LADDERS: dict[str, list[str]] = {
         "opencode/mimo-v2.6-flash-free",
         "opencode/flint-40b-free",
         "opencode/tidepool-alpha-free",
-        "freellmapi/auto:smartnfast",
     ],
     "code": [
         "opencode/big-pickle",
@@ -56,7 +114,6 @@ OPENCODE_TASK_LADDERS: dict[str, list[str]] = {
         "opencode/iceman-free",
         "opencode/mimo-v2.6-flash-free",
         "opencode/nemotron-3.5-super-vl-free",
-        "freellmapi/auto:best-free-pool",
     ],
     "deep": [
         "opencode/deepseek-v4.1-flash-free",
@@ -65,7 +122,6 @@ OPENCODE_TASK_LADDERS: dict[str, list[str]] = {
         "opencode/beam-free",
         "opencode/longcat-2.5-free",
         "opencode/iceman-free",
-        "freellmapi/auto:best-free-pool",
     ],
     "review": [
         "opencode/deepseek-v4.1-flash-free",
@@ -73,7 +129,6 @@ OPENCODE_TASK_LADDERS: dict[str, list[str]] = {
         "opencode/nemotron-3.5-super-vl-free",
         "opencode/beam-free",
         "opencode/flint-40b-free",
-        "freellmapi/auto:best-free-pool",
     ],
 }
 
@@ -103,9 +158,17 @@ def load_user_config() -> dict[str, Any]:
 
 def save_user_config(cfg: dict[str, Any]) -> pathlib.Path:
     ensure_home()
-    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp = _unique_tmp(CONFIG_PATH)
     tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)  # config may hold an API key: owner-only
+    except OSError:
+        pass
     tmp.replace(CONFIG_PATH)
+    try:
+        os.chmod(CONFIG_PATH, 0o600)
+    except OSError:
+        pass
     return CONFIG_PATH
 
 
@@ -127,7 +190,7 @@ def _http_json(
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     resp = opener.open(req, timeout=timeout)
-    raw = resp.read().decode("utf-8", errors="replace")
+    raw = resp.read(5_242_881).decode("utf-8", errors="replace")  # 5 MiB cap: never slurp unbounded bodies
     return resp.status, json.loads(raw) if raw.strip() else {}
 
 
@@ -138,7 +201,7 @@ def _read_env_files() -> dict[str, str]:
         pathlib.Path.home() / "AppData" / "Local" / "hermes" / ".env",
         pathlib.Path.home() / ".config" / "harnessxgate" / ".env",
     ]
-    allowed = {"FREELLMAPI_API_KEY", "HERMES_CUSTOM_1_API_KEY", "OPENAI_API_KEY", "HARNESSXGATE_API_KEY"}
+    allowed = {"FREELLMAPI_API_KEY", "HERMES_CUSTOM_1_API_KEY", "HARNESSXGATE_API_KEY"}
     found: dict[str, str] = {}
     for p in candidates:
         if not p.exists():
@@ -179,10 +242,9 @@ def _get_freellmapi_key() -> str | None:
         val = os.environ.get(env_name, "").strip()
         if val:
             return val
-    if keys.get("OPENAI_API_KEY"):
-        return keys["OPENAI_API_KEY"]
-    val = os.environ.get("OPENAI_API_KEY", "").strip()
-    return val or None
+    # Deliberately NO OPENAI_API_KEY fallback: a generic OpenAI key must never be
+    # sent to whatever FREELLMAPI_URL happens to point at.
+    return None
 
 
 def _get_ollama_url() -> str:
@@ -194,11 +256,16 @@ def _get_ollama_url() -> str:
     ).rstrip("/")
 
 
+_WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/]")
+
+
 def _win_to_wsl_path(path_str: str) -> str:
-    p = pathlib.Path(path_str).resolve().as_posix()
-    if len(p) >= 2 and p[1] == ":":
-        return f"/mnt/{p[0].lower()}{p[2:]}"
-    return p
+    s = str(path_str).strip()
+    m = _WIN_DRIVE_RE.match(s)
+    if m:  # Windows-style input works on POSIX too (Path.resolve() would mangle it)
+        rest = s[2:].replace("\\", "/")
+        return f"/mnt/{m.group(1).lower()}{rest}"
+    return pathlib.Path(s).resolve().as_posix()
 
 
 def _resolve_copilot_bin() -> str | None:
@@ -313,8 +380,7 @@ def _emit_event(msg: str) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{ts}] {msg}"
     try:
-        ensure_home()
-        with _STATE_LOCK:
+        with _state_file_lock():
             with EVENTS_LOG_PATH.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
     except Exception:
@@ -326,13 +392,43 @@ def _emit_event(msg: str) -> None:
         pass
 
 
+def _read_state_file() -> dict[str, Any]:
+    try:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8")) if STATE_PATH.exists() else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_state_file(active: dict[str, Any], recent: list[Any]) -> None:
+    by_engine: dict[str, int] = {}
+    for item in active.values():
+        if isinstance(item, dict):
+            eng = str(item.get("engine", "unknown"))
+            by_engine[eng] = by_engine.get(eng, 0) + 1
+    new_state = {"active_count": len(active), "by_engine": by_engine, "active": active, "recent": recent}
+    tmp = _unique_tmp(STATE_PATH)
+    tmp.write_text(json.dumps(new_state, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(STATE_PATH)
+
+
+def _safe_ts(value: Any, fallback: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _stale_ttl_s() -> float:
+    try:
+        return max(60.0, float(os.environ.get("HARNESSXGATE_STALE_TTL_S", "900")))
+    except ValueError:
+        return 900.0
+
+
 def _update_run_state(run_id: str, entry: dict[str, Any] | None, *, finish: dict[str, Any] | None = None) -> None:
-    ensure_home()
-    with _STATE_LOCK:
-        try:
-            state = json.loads(STATE_PATH.read_text(encoding="utf-8")) if STATE_PATH.exists() else {}
-        except Exception:
-            state = {}
+    with _state_file_lock():
+        state = _read_state_file()
         active = state.get("active") if isinstance(state.get("active"), dict) else {}
         recent = state.get("recent") if isinstance(state.get("recent"), list) else []
         if entry is not None:
@@ -341,46 +437,59 @@ def _update_run_state(run_id: str, entry: dict[str, Any] | None, *, finish: dict
             active.pop(run_id, None)
             recent.insert(0, finish)
             recent = recent[:30]
-        by_engine: dict[str, int] = {}
-        for item in active.values():
-            eng = str(item.get("engine", "unknown"))
-            by_engine[eng] = by_engine.get(eng, 0) + 1
-        new_state = {"active_count": len(active), "by_engine": by_engine, "active": active, "recent": recent}
-        tmp = STATE_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(new_state, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(STATE_PATH)
+        _write_state_file(active, recent)
 
 
 def get_fleet_status(events_limit: int = 30) -> dict[str, Any]:
-    with _STATE_LOCK:
-        try:
-            state = json.loads(STATE_PATH.read_text(encoding="utf-8")) if STATE_PATH.exists() else {}
-        except Exception:
-            state = {}
+    now = time.time()
+    ttl = _stale_ttl_s()
+    with _state_file_lock():
+        state = _read_state_file()
+        active_dict = state.get("active") if isinstance(state.get("active"), dict) else {}
+        recent = state.get("recent") if isinstance(state.get("recent"), list) else []
+        # Stale reaper: a killed/timed-out run must not haunt `active` forever.
+        reaped: list[str] = []
+        for rid in list(active_dict):
+            item = active_dict[rid]
+            started = _safe_ts(item.get("started_ts") if isinstance(item, dict) else None, now)
+            if now - started > ttl:
+                stale = dict(item) if isinstance(item, dict) else {}
+                recent.insert(0, {
+                    "run_id": rid, "ok": False, "engine": stale.get("engine", "unknown"),
+                    "model": stale.get("model", "unknown"), "task": stale.get("task", "code"),
+                    "elapsed_s": round(now - started, 2), "failovers": 0,
+                    "prompt_preview": stale.get("prompt_preview", ""),
+                    "reply_preview": "[reaped: stale run exceeded TTL]",
+                })
+                del active_dict[rid]
+                reaped.append(rid)
+        if reaped:
+            _write_state_file(active_dict, recent[:30])
         events: list[str] = []
         if EVENTS_LOG_PATH.exists():
             events = EVENTS_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-events_limit:]
-    now = time.time()
-    active_dict = state.get("active") if isinstance(state.get("active"), dict) else {}
     active_list = []
     for rid, item in active_dict.items():
-        rec = dict(item)
+        rec = dict(item) if isinstance(item, dict) else {}
         rec["run_id"] = rid
-        rec["elapsed_s"] = round(max(0.0, now - float(rec.get("started_ts", now))), 1)
+        rec["elapsed_s"] = round(max(0.0, now - _safe_ts(rec.get("started_ts"), now)), 1)
         active_list.append(rec)
+    by_engine: dict[str, int] = {}
+    for rec in active_list:
+        eng = str(rec.get("engine", "unknown"))
+        by_engine[eng] = by_engine.get(eng, 0) + 1
     return {
         "ok": True,
         "active_count": len(active_list),
-        "by_engine": state.get("by_engine", {}),
+        "by_engine": by_engine,
         "active_runs": active_list,
-        "recent_runs": (state.get("recent") or [])[:20],
+        "recent_runs": recent[:20],
         "recent_events": events,
     }
 
 
 def clear_events() -> None:
-    with _STATE_LOCK:
-        ensure_home()
+    with _state_file_lock():
         EVENTS_LOG_PATH.write_text("", encoding="utf-8")
 
 
@@ -412,7 +521,9 @@ def check_opencode_health() -> dict[str, Any]:
         ver = (proc.stdout or proc.stderr or "").strip().splitlines()
         result["version"] = ver[0].strip() if ver else None
         result["status"] = "healthy" if proc.returncode == 0 else "down"
-        result["model_count"] = len(OPENCODE_TASK_LADDERS["code"])
+        # model_count stays 0 until a live catalogue probe proves real models;
+        # the configured ladder size is reported separately, never as a catalogue count.
+        result["configured_ladder_count"] = sum(len(v) for v in OPENCODE_TASK_LADDERS.values())
     except Exception as exc:
         result["status"] = "down"
         result["error"] = str(exc)
@@ -451,7 +562,11 @@ def check_copilot_health() -> dict[str, Any]:
     if cfg_path.exists():
         try:
             raw = cfg_path.read_text(encoding="utf-8", errors="replace")
-            result["auth_configured"] = ("loggedInUsers" in raw or "logged_in_users" in raw) and "login" in raw
+            parsed = json.loads(raw)
+            users: Any = None
+            if isinstance(parsed, dict):
+                users = parsed.get("loggedInUsers") or parsed.get("logged_in_users") or parsed.get("users")
+            result["auth_configured"] = bool(users) if users is not None else ("loggedInUsers" in raw and "login" in raw)
         except Exception:
             pass
     try:
@@ -551,23 +666,33 @@ def check_all_health() -> dict[str, Any]:
 # Engine Execution (`ask`)
 # ---------------------------------------------------------------------------
 
-def ask_opencode(prompt: str, model: str | None, workdir: str, timeout: float = 120.0) -> dict[str, Any]:
+def ask_opencode(
+    prompt: str, model: str | None, workdir: str, timeout: float = 120.0, *, agentic: bool = False
+) -> dict[str, Any]:
     rt = _resolve_opencode_runtime()
     if rt["mode"] == "none" or not rt["bin"]:
         raise RuntimeError("opencode CLI not found")
     chosen_model = model or "opencode/big-pickle"
+    if chosen_model.startswith(("freellmapi/", "freemodel/")):
+        raise ValueError(f"cross-engine model {chosen_model!r} cannot run on opencode")
     if "/" not in chosen_model:
         chosen_model = f"opencode/{chosen_model}"
+
+    # --auto approves edits autonomously: only with explicit agentic consent.
+    run_args = [rt["bin"], "run", "--model", chosen_model]
+    if agentic:
+        run_args.append("--auto")
+    run_args += ["--format", "json", "--archived", prompt]
 
     if rt["mode"] == "wsl":
         workdir_wsl = _win_to_wsl_path(workdir)
         cmd = [
             "wsl", "-d", rt["distro"], "--cd", workdir_wsl, "-e",
             "timeout", "--signal=TERM", "--kill-after=5s", f"{int(timeout)}s",
-            rt["bin"], "run", "--model", chosen_model, "--auto", "--format", "json", "--archived", prompt,
+            *run_args,
         ]
     else:
-        cmd = [rt["bin"], "run", "--model", chosen_model, "--auto", "--format", "json", "--archived", prompt]
+        cmd = run_args
 
     proc = subprocess.run(
         cmd,
@@ -750,25 +875,43 @@ def dispatch_ask(
     failover: bool = True,
     timeout: float = 120.0,
     task: str = "code",
+    allow_cross_engine_failover: bool = False,
+    budget_s: float | None = None,
 ) -> dict[str, Any]:
     attempts: list[dict[str, str]] = []
     run_id = uuid.uuid4().hex[:8]
     started_ts = time.time()
-    preview = " ".join(prompt.strip().split())[:100]
+    preview = _preview(prompt)
+    if budget_s is None:
+        env_budget = os.environ.get("HARNESSXGATE_ASK_BUDGET_S", "")
+        try:
+            budget_s = float(env_budget) if env_budget else min(max(timeout * 4, timeout + 60), 900.0)
+        except ValueError:
+            budget_s = min(max(timeout * 4, timeout + 60), 900.0)
 
     if engine == "auto":
         order = ["opencode", "copilot", "freellmapi", "ollama"]
     else:
+        # Explicit engine means explicit: failover walks that engine's model
+        # ladder only, unless the caller opts into cross-engine failover.
         order = [engine]
-        if failover:
+        if failover and allow_cross_engine_failover:
             for fb in ("freellmapi", "ollama"):
                 if fb not in order:
                     order.append(fb)
 
     _emit_event(f"[{run_id}] START task={task} engine={engine} agentic={agentic} :: {preview}")
+    deadline_hit = False
     for idx, eng in enumerate(order):
+        if deadline_hit:
+            break
         req_model = model if idx == 0 else None
         for use_model in _models_for_engine(eng, req_model, failover, task=task):
+            if time.time() - started_ts > budget_s:
+                attempts.append({"engine": eng, "model": str(use_model or "default"), "error": f"overall deadline exceeded ({budget_s:.0f}s budget)"})
+                _emit_event(f"[{run_id}] DEADLINE budget={budget_s:.0f}s")
+                deadline_hit = True
+                break
             model_label = str(use_model or "default")
             _update_run_state(
                 run_id,
@@ -786,7 +929,7 @@ def dispatch_ask(
             _emit_event(f"[{run_id}] TRY engine={eng} model={model_label}")
             try:
                 if eng == "opencode":
-                    res = ask_opencode(prompt, use_model, workdir, timeout=timeout)
+                    res = ask_opencode(prompt, use_model, workdir, timeout=timeout, agentic=agentic)
                 elif eng == "copilot":
                     res = ask_copilot(prompt, use_model, workdir, agentic=agentic, timeout=timeout)
                 elif eng == "freellmapi":
@@ -812,7 +955,7 @@ def dispatch_ask(
                         "elapsed_s": elapsed,
                         "failovers": len(attempts),
                         "prompt_preview": preview,
-                        "reply_preview": str(res.get("text", ""))[:240],
+                        "reply_preview": _preview(str(res.get("text", "")), limit=240),
                     },
                 )
                 _emit_event(f"[{run_id}] DONE engine={res.get('engine', eng)} model={res.get('model', model_label)} elapsed={elapsed}s")
@@ -821,7 +964,7 @@ def dispatch_ask(
                 err_str = str(exc)
                 attempts.append({"engine": eng, "model": model_label, "error": err_str})
                 _emit_event(f"[{run_id}] FAILOVER engine={eng} model={model_label} err={err_str[:120]}")
-                if any(tok in err_str.lower() for tok in ("unreachable", "missing apikey", "not found", "connection refused")):
+                if any(tok in err_str.lower() for tok in ("unreachable", "missing apikey", "not found", "connection refused", "timed out", "timeoutexpired")):
                     break
 
     elapsed = round(time.time() - started_ts, 2)

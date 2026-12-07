@@ -113,6 +113,65 @@ class TestHarnessXGate(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_explicit_engine_does_not_cross_failover_by_default(self) -> None:
+        with mock.patch.object(router, "ask_opencode", side_effect=RuntimeError("opencode CLI not found")), mock.patch.object(
+            router, "ask_freellmapi", return_value={"ok": True, "engine": "freellmapi", "model": "m", "text": "x"}
+        ) as fl:
+            res = router.dispatch_ask(prompt="hi", engine="opencode", task="quick")
+        self.assertFalse(res["ok"])
+        fl.assert_not_called()
+
+    def test_stale_run_is_reaped(self) -> None:
+        router._update_run_state("deadbeef", {"engine": "opencode", "model": "m", "task": "code", "started_ts": 0, "prompt_preview": "old"})
+        st = router.get_fleet_status()
+        self.assertEqual(st["active_count"], 0)
+        self.assertTrue(st["recent_runs"] and "reaped" in str(st["recent_runs"][0]["reply_preview"]))
+
+    def test_prompt_preview_redacted_by_default(self) -> None:
+        secretish = "my secret prompt " + "x" * 50
+        with mock.patch.object(router, "ask_freellmapi", return_value={"ok": True, "engine": "freellmapi", "model": "m", "text": "private reply"}):
+            res = router.dispatch_ask(prompt=secretish, engine="freellmapi", task="quick")
+        self.assertTrue(res["ok"])
+        st = router.get_fleet_status()
+        self.assertNotIn("secret prompt", json.dumps(st))
+        self.assertNotIn("private reply", json.dumps(st["recent_runs"]))
+        state_text = router.STATE_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("secret prompt", state_text)
+
+    def test_win_to_wsl_path_on_posix(self) -> None:
+        self.assertEqual(router._win_to_wsl_path("C:/Projects/x"), "/mnt/c/Projects/x")
+        self.assertEqual(router._win_to_wsl_path(r"D:\Work\y"), "/mnt/d/Work/y")
+
+    def test_ladders_have_no_cross_engine_rungs(self) -> None:
+        for models in router.OPENCODE_TASK_LADDERS.values():
+            for m in models:
+                self.assertFalse(m.startswith("freellmapi/"), m)
+
+    def test_dashboard_rejects_cross_origin_and_unknown_api(self) -> None:
+        srv = dashboard.http.server.ThreadingHTTPServer(("127.0.0.1", 0), dashboard.DashboardHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(f"http://127.0.0.1:{port}/api/nope", timeout=3)
+            self.assertEqual(ctx.exception.code, 404)
+            ctx.exception.close()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/ask",
+                data=b'{"prompt":"hi"}',
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                opener.open(req, timeout=3)
+            self.assertEqual(ctx2.exception.code, 403)
+            ctx2.exception.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_no_hardcoded_personal_identifiers(self) -> None:
         forbidden = ["emadg", "elilain_secret", "Elsebaey", "medical_dms", "hugesystem"]
         for path in REPO_ROOT.rglob("*"):

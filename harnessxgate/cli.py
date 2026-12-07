@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import sys
+import threading
 import webbrowser
 
 from harnessxgate import __version__, dashboard, mcp_server, router, watch
@@ -15,10 +17,14 @@ def _run_setup() -> int:
     print("HarnessXGate Quick Setup (press Enter to skip any step)\n")
     cfg = router.load_user_config()
     cur_url = cfg.get("freellmapi_url", "http://127.0.0.1:3001")
-    url = input(f"OpenAI-compatible / FreeLLMAPI URL [{cur_url}]: ").strip() or cur_url
-    key = input("API key (leave blank to keep existing or use free CLI engines only): ").strip()
-    ollama_cur = cfg.get("ollama_url", "http://127.0.0.1:11434")
-    ollama_url = input(f"Ollama local URL [{ollama_cur}]: ").strip() or ollama_cur
+    try:
+        url = input(f"OpenAI-compatible / FreeLLMAPI URL [{cur_url}]: ").strip() or cur_url
+        key = getpass.getpass("API key (blank to keep existing/free engines only, input hidden): ").strip()
+        ollama_cur = cfg.get("ollama_url", "http://127.0.0.1:11434")
+        ollama_url = input(f"Ollama local URL [{ollama_cur}]: ").strip() or ollama_cur
+    except EOFError:
+        print("\nSetup cancelled (stdin closed).", file=sys.stderr)
+        return 130
     cfg["freellmapi_url"] = url
     cfg["ollama_url"] = ollama_url
     if key:
@@ -31,6 +37,13 @@ def _run_setup() -> int:
         print(f"  - {name:10s}: {info.get('status')} ({info.get('model_count', 0)} models)")
     print("\nNext: run `hxg` to open the live dashboard in your browser!")
     return 0
+
+
+def _positive_float(value: str) -> float:
+    out = float(value)
+    if out <= 0:
+        raise argparse.ArgumentTypeError("must be > 0")
+    return out
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,12 +71,12 @@ def build_parser() -> argparse.ArgumentParser:
     ask_p.add_argument("--workdir", default=".")
     ask_p.add_argument("--agentic", action="store_true")
     ask_p.add_argument("--no-failover", action="store_true")
-    ask_p.add_argument("--timeout", type=float, default=120.0)
+    ask_p.add_argument("--timeout", type=_positive_float, default=120.0)
     ask_p.add_argument("--json", action="store_true", dest="as_json", help="Print full JSON telemetry")
 
     watch_p = sub.add_parser("watch", help="Live terminal worker monitor")
     watch_p.add_argument("--once", action="store_true")
-    watch_p.add_argument("--interval", type=float, default=1.0)
+    watch_p.add_argument("--interval", type=_positive_float, default=1.0)
 
     sess_p = sub.add_parser("sessions", help="List recent OpenCode and Copilot sessions")
     sess_p.add_argument("--engine", choices=["all", "opencode", "copilot"], default="all")
@@ -82,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
         port = getattr(args, "port", 7878)
         open_browser = not getattr(args, "no_browser", False)
         if open_browser:
-            webbrowser.open(f"http://127.0.0.1:{port}")
+            threading.Timer(0.8, webbrowser.open, args=(f"http://127.0.0.1:{port}",)).start()
         return dashboard.run_server(port=port)
 
     if cmd == "health":

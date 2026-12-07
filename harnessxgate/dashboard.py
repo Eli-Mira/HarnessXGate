@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
+import pathlib
+import secrets
 import threading
 import time
 import urllib.parse
@@ -15,6 +18,17 @@ from harnessxgate import __version__, router
 _HEALTH_LOCK = threading.Lock()
 _health_cache: dict[str, Any] = {"t": 0.0, "data": None}
 MAX_POST_BYTES = 262_144  # 256 KiB
+# Per-run POST token (set by run_server). None = disabled (unit tests, direct handler use).
+_RUN_TOKEN: str | None = None
+
+
+def _dashboard_workdir() -> str:
+    override = os.environ.get("HARNESSXGATE_DASHBOARD_WORKDIR", "").strip()
+    if override:
+        return override
+    ws = router.HOME_DIR / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    return str(ws)
 
 
 def get_health(*, force: bool = False) -> dict[str, Any]:
@@ -204,6 +218,7 @@ HTML = r"""<!doctype html>
 <footer>HarnessXGate v__VERSION__ · 100% local loopback (127.0.0.1) · Zero telemetry · MIT License</footer>
 
 <script>
+const DASH_TOKEN = '__DASH_TOKEN__';
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -328,7 +343,7 @@ async function runPrompt() {
   try {
     const res = await fetch('/api/ask', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: {'Content-Type': 'application/json', 'X-HarnessXGate-Token': DASH_TOKEN},
       body: JSON.stringify({
         prompt,
         task: $('ask-task').value,
@@ -355,7 +370,7 @@ async function runPrompt() {
 }
 
 async function clearLog() {
-  await fetch('/api/events/clear', {method: 'POST'});
+  await fetch('/api/events/clear', {method: 'POST', headers: {'X-HarnessXGate-Token': DASH_TOKEN}});
   refresh(false);
 }
 
@@ -397,17 +412,50 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/health":
             force = qs.get("force", ["0"])[0] == "1"
             self._send(json.dumps(get_health(force=force), indent=2, ensure_ascii=False), "application/json")
+        elif path.startswith("/api/"):
+            self._send('{"error": "Not found"}', "application/json", status=404)
         else:
-            self._send(HTML, "text/html; charset=utf-8")
+            html = HTML.replace("__DASH_TOKEN__", _RUN_TOKEN or "")
+            self._send(html, "text/html; charset=utf-8")
+
+    def _post_guard_ok(self) -> bool:
+        """Host must be loopback (DNS-rebinding), Origin if present must match Host, token if set."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        hostname = host.rsplit(":", 1)[0].strip("[]")
+        if hostname not in ("127.0.0.1", "localhost", "::1"):
+            self._send('{"ok": false, "error": "Forbidden host"}', "application/json", status=403)
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            parsed = urllib.parse.urlparse(origin)
+            if f"{parsed.hostname}:{parsed.port}" != host and parsed.hostname not in ("127.0.0.1", "localhost"):
+                self._send('{"ok": false, "error": "Forbidden origin"}', "application/json", status=403)
+                return False
+        if _RUN_TOKEN and not secrets.compare_digest(self.headers.get("X-HarnessXGate-Token") or "", _RUN_TOKEN):
+            self._send('{"ok": false, "error": "Bad or missing dashboard token"}', "application/json", status=403)
+            return False
+        return True
 
     def do_POST(self) -> None:  # noqa: N802
         path = urllib.parse.urlparse(self.path).path
         if path == "/api/events/clear":
+            if not self._post_guard_ok():
+                return
             router.clear_events()
             self._send('{"ok": true}', "application/json")
             return
         if path == "/api/ask":
-            length = int(self.headers.get("Content-Length") or "0")
+            if not self._post_guard_ok():
+                return
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            if "application/json" not in ctype:
+                self._send('{"ok": false, "error": "Content-Type must be application/json"}', "application/json", status=415)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send('{"ok": false, "error": "Invalid Content-Length"}', "application/json", status=400)
+                return
             if length <= 0 or length > MAX_POST_BYTES:
                 self._send('{"ok": false, "error": "Invalid payload size"}', "application/json", status=400)
                 return
@@ -426,13 +474,23 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 engine = "auto"
             if task not in {"quick", "code", "deep", "review"}:
                 task = "code"
-            res = router.dispatch_ask(prompt=prompt, engine=engine, task=task, failover=True, timeout=120.0)
+            res = router.dispatch_ask(
+                prompt=prompt,
+                engine=engine,
+                task=task,
+                workdir=_dashboard_workdir(),
+                failover=True,
+                allow_cross_engine_failover=(engine == "auto"),
+                timeout=120.0,
+            )
             self._send(json.dumps(res, ensure_ascii=False), "application/json")
             return
         self._send('{"error": "Not found"}', "application/json", status=404)
 
 
 def run_server(host: str = "127.0.0.1", port: int = 7878) -> int:
+    global _RUN_TOKEN
+    _RUN_TOKEN = os.environ.get("HARNESSXGATE_DASHBOARD_TOKEN", "").strip() or secrets.token_urlsafe(24)
     server = http.server.ThreadingHTTPServer((host, port), DashboardHandler)
     print(f"HarnessXGate dashboard running at http://{host}:{port}  (Ctrl+C to stop)")
     try:
