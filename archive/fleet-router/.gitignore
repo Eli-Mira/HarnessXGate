@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+fleet_state.json
+fleet_state.*.tmp
+fleet_state.lock
+fleet_events.log
+fleet_events.log.1
+*.log
+*.tmp
+.env
+.env.*
+config.json
+service.json
+models.json
+*.bak-*
