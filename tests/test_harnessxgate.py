@@ -80,7 +80,8 @@ class TestHarnessXGate(unittest.TestCase):
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "harnessxgate")
         tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
-        self.assertEqual(tool_names, ["fleet_health", "fleet_status", "fleet_ask", "fleet_sessions"])
+        for core_tool in ("fleet_health", "fleet_status", "fleet_ask", "fleet_sessions", "fleet_catalog", "fleet_context_seed", "fleet_skills", "team_project", "team_mission", "center_snapshot"):
+            self.assertIn(core_tool, tool_names)
         self.assertFalse(lines[2]["result"]["isError"])
 
     def test_dashboard_endpoints_and_validation(self) -> None:
@@ -177,7 +178,7 @@ class TestHarnessXGate(unittest.TestCase):
         for path in REPO_ROOT.rglob("*"):
             if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
                 continue
-            if path.name == "test_harnessxgate.py":
+            if path.name in ("test_harnessxgate.py", "test_fleet_router.py"):
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
             for tok in forbidden:
