@@ -324,6 +324,89 @@ class TestHarnessXGateV2(unittest.TestCase):
         self.assertNotIn("..", m["id"])
         self.assertNotIn("/", m["id"])
 
+    def test_desktop_app_single_instance_and_shutdown(self) -> None:
+        from harnessxgate import desktop_app
+
+        srv = dashboard.http.server.ThreadingHTTPServer(("127.0.0.1", 0), dashboard.DashboardHandler)
+        dashboard._ACTIVE_SERVER = srv
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            chosen_port, already = desktop_app._choose_port(port)
+            self.assertEqual(chosen_port, port)
+            self.assertTrue(already)
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/shutdown",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(req, timeout=3) as r:
+                self.assertEqual(r.status, 200)
+                data = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(data["ok"])
+            t.join(timeout=3)
+            self.assertFalse(t.is_alive())
+        finally:
+            dashboard._ACTIVE_SERVER = None
+            srv.server_close()
+
+    def test_antigravity_hermes_and_deepai_clean_dialogue_extraction(self) -> None:
+        import os, sqlite3
+
+        # 1. Antigravity transcript: USER_INPUT + PLANNER_RESPONSE kept, GENERIC tool noise dropped
+        agy_brain = self.tmp / "agy_brain"
+        log_fp = agy_brain / "conv-abc123" / ".system_generated" / "logs" / "transcript.jsonl"
+        log_fp.parent.mkdir(parents=True)
+        log_fp.write_text(
+            json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\nBuild auth middleware\n</USER_REQUEST>"}) + "\n"
+            + json.dumps({"type": "GENERIC", "content": "NOISY_TOOL_STDOUT_DUMP_12345"}) + "\n"
+            + json.dumps({"type": "PLANNER_RESPONSE", "content": "We decided to use JWT rotation."}) + "\n",
+            encoding="utf-8",
+        )
+
+        # 2. Hermes SQLite read-only sessions + messages
+        hdb = self.tmp / "hermes_state.db"
+        con = sqlite3.connect(str(hdb))
+        con.execute("CREATE TABLE sessions (id TEXT, title TEXT, display_name TEXT, cwd TEXT, model TEXT, message_count INT, started_at REAL, last_activity_at REAL)")
+        con.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL)")
+        con.execute("INSERT INTO sessions VALUES ('hs-1', 'ERP Migration Plan', NULL, 'C:/Projects', 'sonnet', 2, 1700000000, 1700000100)")
+        con.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('hs-1', 'user', 'Check migration scripts', 1700000010)")
+        con.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('hs-1', 'assistant', 'Found 3 SQL migrations ready.', 1700000020)")
+        con.commit()
+        con.close()
+
+        # 3. DeepAI nested message JSONL (skips thinking/session metadata)
+        da_fp = self.tmp / "deepai_sess.jsonl"
+        da_fp.write_text(
+            json.dumps({"type": "session", "id": "da-1"}) + "\n"
+            + json.dumps({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": "Fix checkout bug"}]}}) + "\n"
+            + json.dumps({"type": "message", "message": {"role": "assistant", "content": [{"type": "thinking", "text": "secret thoughts"}, {"type": "text", "text": "Patched cart total."}]}}) + "\n",
+            encoding="utf-8",
+        )
+
+        with mock.patch.dict(os.environ, {"HARNESSXGATE_ANTIGRAVITY_DIR": str(agy_brain), "HARNESSXGATE_HERMES_DB": str(hdb)}):
+            agy_src = context_seeder.load_source("antigravity:latest")
+            self.assertIn("Build auth middleware", agy_src["text"])
+            self.assertIn("JWT rotation", agy_src["text"])
+            self.assertNotIn("NOISY_TOOL_STDOUT_DUMP_12345", agy_src["text"])
+
+            hm_src = context_seeder.load_source("hermes:latest")
+            self.assertIn("ERP Migration Plan", hm_src["text"])
+            self.assertIn("Found 3 SQL migrations ready", hm_src["text"])
+
+            convs = context_seeder.list_all_conversations(agent="antigravity", limit=5)
+            self.assertEqual(convs["total"], 1)
+            self.assertEqual(convs["conversations"][0]["source_spec"], "antigravity:conv-abc123")
+
+        da_src = context_seeder.load_source(f"transcript:{da_fp}")
+        self.assertIn("Fix checkout bug", da_src["text"])
+        self.assertIn("Patched cart total", da_src["text"])
+        self.assertNotIn("secret thoughts", da_src["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
