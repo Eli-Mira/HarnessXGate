@@ -8,6 +8,7 @@ __all__ = [
     "command_center",
     "context_seeder",
     "dashboard",
+    "desktop_app",
     "mcp_server",
     "router",
     "sandbox",

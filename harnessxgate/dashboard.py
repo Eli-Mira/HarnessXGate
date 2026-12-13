@@ -12,12 +12,15 @@ import time
 import urllib.parse
 from typing import Any
 
-from harnessxgate import __version__, command_center, router, skills
+from harnessxgate import __version__, command_center, context_seeder, router, sandbox, skills, team
 
 _HEALTH_LOCK = threading.Lock()
 _health_cache: dict[str, Any] = {"t": 0.0, "data": None}
+_CENTER_LOCK = threading.Lock()
+_center_cache: dict[str, Any] = {"t": 0.0, "data": None}
 MAX_POST_BYTES = 262_144  # 256 KiB
 _RUN_TOKEN: str | None = None
+_ACTIVE_SERVER: http.server.ThreadingHTTPServer | None = None
 
 
 def _dashboard_workdir() -> str:
@@ -40,6 +43,40 @@ def get_health(*, force: bool = False) -> dict[str, Any]:
     with _HEALTH_LOCK:
         _health_cache["t"] = time.time()
         _health_cache["data"] = data
+    return data
+
+
+def get_center(*, force: bool = False) -> dict[str, Any]:
+    """Cached Command Center snapshot (30s TTL for disk/subprocess probes, live SQLite team/catalog)."""
+    now = time.time()
+    cached: dict[str, Any] | None = None
+    with _CENTER_LOCK:
+        if not force and _center_cache["data"] is not None and now - _center_cache["t"] < 30.0:
+            cached = dict(_center_cache["data"])
+    if cached is not None:
+        store = router.get_store()
+        team_projects = store.list_projects()
+        all_missions = store.list_missions()
+        open_escs = store.list_escalations("open")
+        cat = store.list_catalog()
+        cached["team"] = {
+            "project_count": len(team_projects),
+            "mission_count": len(all_missions),
+            "open_escalation_count": len(open_escs),
+            "projects": team_projects[:20],
+            "escalations": open_escs[:20],
+        }
+        cached["catalog"] = {
+            "total": len(cat),
+            "live": sum(1 for c in cat if c.get("live")),
+            "on_cooldown": sum(1 for c in cat if c.get("on_cooldown")),
+            "brain_profiles": router.get_brain_profiles(),
+        }
+        return cached
+    data = command_center.get_command_center_snapshot(check_readonly=True, include_health=False)
+    with _CENTER_LOCK:
+        _center_cache["t"] = time.time()
+        _center_cache["data"] = dict(data)
     return data
 
 
@@ -76,7 +113,7 @@ HTML = r"""<!doctype html>
   body{margin:0;background:var(--bg);color:var(--fg);
        font:14px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
   header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;
-         padding:18px 28px;border-bottom:1px solid var(--line);background:#0f0f11;position:sticky;top:0;z-index:5}
+         padding:16px 26px;border-bottom:1px solid var(--line);background:#0f0f11;position:sticky;top:0;z-index:5}
   .brand{display:flex;align-items:baseline;gap:12px}
   h1{margin:0;font:600 22px/1.1 Georgia,"Times New Roman",serif;letter-spacing:.3px;color:var(--fg)}
   .ver{font-size:11px;padding:2px 8px;border-radius:99px;background:var(--gold-soft);color:var(--gold);font-weight:600}
@@ -87,12 +124,15 @@ HTML = r"""<!doctype html>
   button:hover{border-color:var(--gold);color:var(--gold)}
   button.primary{background:var(--gold);color:#141210;border-color:var(--gold);font-weight:600}
   button.primary:hover{filter:brightness(1.08);color:#141210}
+  button.active{border-color:var(--gold);background:var(--gold-soft);color:var(--gold)}
   button:disabled{opacity:.5;cursor:not-allowed}
-  main{padding:22px 28px 64px;max-width:1240px;margin:0 auto}
-  .section-head{display:flex;align-items:center;justify-content:space-between;margin:24px 0 10px}
+  main{padding:20px 26px 64px;max-width:1280px;margin:0 auto}
+  .section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:24px 0 10px}
   h2{font:600 12px/1.2 inherit;letter-spacing:1.5px;text-transform:uppercase;color:var(--gold);margin:0}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px}
+  .two-col{display:grid;grid-template-columns:1.15fr 1fr;gap:14px}
+  @media (max-width:920px){.two-col{grid-template-columns:1fr}}
+  .card,.box{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px}
   .card .top{display:flex;align-items:center;justify-content:space-between;gap:8px}
   .card .name{font-size:12px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);font-weight:600}
   .badge{font-size:11px;padding:2px 8px;border-radius:99px;font-weight:600;white-space:nowrap}
@@ -100,21 +140,29 @@ HTML = r"""<!doctype html>
   .badge.warn{background:var(--amber-soft);color:var(--amber)}
   .badge.err{background:var(--red-soft);color:var(--red)}
   .badge.muted{background:#222227;color:var(--muted)}
+  .badge.gold{background:var(--gold-soft);color:var(--gold)}
   .card .status{margin-top:6px;font-size:18px;font-weight:600;color:var(--fg)}
   .card .meta{margin-top:5px;font-size:12px;color:var(--muted);word-break:break-word}
   .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);margin-right:7px;vertical-align:middle}
   .dot.on{background:var(--green);box-shadow:0 0 8px var(--green)}
   .dot.warn{background:var(--amber)}
   .dot.off{background:var(--red)}
-  .ask-box{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px}
-  .ask-row{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;align-items:center}
-  select{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:7px 10px;font:13px inherit}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center}
+  select,input[type=text]{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:7px 10px;font:13px inherit}
+  input[type=text]{flex:1;min-width:170px}
   textarea{width:100%;min-height:76px;resize:vertical;background:#0e0e10;color:var(--fg);
-           border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:14px/1.5 inherit}
-  textarea:focus,select:focus{outline:none;border-color:var(--gold)}
+           border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:13px/1.5 inherit}
+  textarea:focus,select:focus,input:focus{outline:none;border-color:var(--gold)}
   .reply-box{margin-top:12px;padding:12px 14px;border-radius:8px;background:#0e0e10;border:1px solid var(--line);
              font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;display:none}
   .reply-meta{font-size:12px;color:var(--gold);margin-bottom:6px;font-family:ui-sans-serif,system-ui,sans-serif}
+  .convo-list{max-height:230px;overflow:auto;border:1px solid var(--line);border-radius:8px;background:#0e0e10;margin-bottom:10px}
+  .convo-item{display:flex;align-items:flex-start;gap:9px;padding:8px 10px;border-bottom:1px solid #1a1a1f;cursor:pointer;font-size:12px}
+  .convo-item:last-child{border-bottom:none}
+  .convo-item:hover{background:#16161b}
+  .convo-item input{margin-top:3px;accent-color:var(--gold)}
+  .convo-title{color:var(--fg);font-weight:500;line-height:1.35}
+  .convo-sub{color:var(--muted);font-size:11px;margin-top:2px}
   table{width:100%;border-collapse:collapse;font-size:13px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
   th{text-align:left;color:var(--muted);font-weight:600;border-bottom:1px solid var(--line);
      padding:10px 12px;text-transform:uppercase;letter-spacing:.7px;font-size:11px;background:#111114}
@@ -123,13 +171,13 @@ HTML = r"""<!doctype html>
   .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
   #events{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
           padding:12px 14px;font:12px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace;
-          color:#c2bdb6;max-height:260px;overflow:auto;white-space:pre-wrap}
-  .empty{color:var(--muted);font-style:italic}
+          color:#c2bdb6;max-height:240px;overflow:auto;white-space:pre-wrap}
+  .empty{color:var(--muted);font-style:italic;padding:8px 2px}
   .guide{display:none;margin-top:14px;background:var(--panel);border:1px solid var(--gold);border-radius:var(--radius);padding:16px 18px}
   .guide.open{display:block}
   pre.code{background:#0b0b0c;border:1px solid var(--line);border-radius:7px;padding:10px 12px;overflow:auto;
            font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;color:#dcd7cf;margin:6px 0 12px}
-  footer{padding:14px 28px 32px;color:#6c6862;font-size:12px;text-align:center}
+  footer{padding:14px 26px 32px;color:#6c6862;font-size:12px;text-align:center}
 </style>
 </head>
 <body>
@@ -140,9 +188,10 @@ HTML = r"""<!doctype html>
     <span class="tag">Unified AI Command Center · <span id="clock">—</span></span>
   </div>
   <div class="actions">
-    <button id="btn-refresh" onclick="refresh(true)">Refresh Engines</button>
+    <button id="btn-refresh" onclick="refresh(true)">Refresh All</button>
     <button id="btn-catalog" onclick="refreshCatalog()">Sync Live Models</button>
-    <button onclick="toggleGuide()">Setup &amp; MCP Guide</button>
+    <button onclick="toggleGuide()">MCP &amp; Setup</button>
+    <button id="btn-quit" onclick="quitApp()" style="border-color:var(--red);color:var(--red)">Quit App</button>
   </div>
 </header>
 
@@ -152,7 +201,7 @@ HTML = r"""<!doctype html>
       <h2>Unified Setup &amp; MCP Connection</h2>
       <button onclick="toggleGuide()">Close</button>
     </div>
-    <p class="tag" style="margin-top:0">Launch standalone desktop app window anytime with <code>hxg app</code> (~20 MB footprint, zero Electron overhead).</p>
+    <p class="tag" style="margin-top:0">Double-click <code>HarnessXGate.exe</code> on Desktop anytime. Zero terminal commands required.</p>
     <pre class="code" id="mcp-cmd">agy mcp add harnessxgate hxg mcp</pre>
     <button onclick="copyText('mcp-cmd', this)">Copy Antigravity Command</button>
     <pre class="code" id="mcp-json">{
@@ -166,12 +215,46 @@ HTML = r"""<!doctype html>
     <button onclick="copyText('mcp-json', this)">Copy MCP JSON</button>
   </div>
 
+  <!-- CONTINUE FROM OLD CONVERSATIONS (CROSS-AGENT CONTEXT SEEDER) -->
   <div class="section-head" style="margin-top:6px">
-    <h2>Quick Ask (Auto-Failover Playground)</h2>
-    <span class="tag" id="ask-hint">5-engine failover + live cooldowns · Ctrl+Enter to run</span>
+    <h2>Continue From Old Conversations (Cross-Agent Context Seeder)</h2>
+    <span class="tag" id="convo-counts">loading conversations…</span>
   </div>
-  <div class="ask-box">
-    <div class="ask-row">
+  <div class="box two-col">
+    <div>
+      <div class="row" id="agent-filters">
+        <button class="active" data-agent="all" onclick="setAgentFilter('all', this)">All Agents</button>
+        <button data-agent="antigravity" onclick="setAgentFilter('antigravity', this)">Antigravity</button>
+        <button data-agent="hermes" onclick="setAgentFilter('hermes', this)">Hermes / Lain</button>
+        <button data-agent="copilot" onclick="setAgentFilter('copilot', this)">Copilot</button>
+        <button data-agent="deepai" onclick="setAgentFilter('deepai', this)">DeepAI</button>
+        <button data-agent="opencode" onclick="setAgentFilter('opencode', this)">OpenCode</button>
+        <button data-agent="claude" onclick="setAgentFilter('claude', this)">Claude</button>
+        <button onclick="loadConversations()">Reload</button>
+      </div>
+      <div class="convo-list" id="convo-list"><div class="empty" style="padding:12px">Scanning local AI sessions…</div></div>
+      <div class="row" style="margin-bottom:0">
+        <input type="text" id="extra-file-source" placeholder="Optional: add local file path (e.g. Obsidian note or chat export .md)">
+      </div>
+    </div>
+    <div>
+      <div class="row">
+        <input type="text" id="seed-goal" placeholder="What are we continuing? (optional goal)">
+        <button class="primary" id="btn-seed" onclick="seedSelectedContext()">Seed &amp; Distill (FreeLLMAPI)</button>
+        <button onclick="clearSeededContext()">Clear</button>
+      </div>
+      <div class="tag" id="seed-status" style="margin-bottom:6px">Select 1+ old conversations on the left → click Seed &amp; Distill. Sensitive secrets are automatically redacted.</div>
+      <textarea id="seeded-brief" style="min-height:190px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace" placeholder="Distilled PROJECT_BRIEF.md will appear here — automatically attached to Quick Ask and Autonomous Team projects when non-empty."></textarea>
+    </div>
+  </div>
+
+  <!-- QUICK ASK PLAYGROUND -->
+  <div class="section-head">
+    <h2>Quick Ask (Auto-Failover Playground)</h2>
+    <span class="tag" id="ask-context-badge">No seeded context attached · Ctrl+Enter to run</span>
+  </div>
+  <div class="box">
+    <div class="row">
       <label class="tag">Task:
         <select id="ask-task">
           <option value="auto" selected>Auto Classify</option>
@@ -193,47 +276,67 @@ HTML = r"""<!doctype html>
       </label>
       <button class="primary" id="btn-run" onclick="runPrompt()">Run Prompt</button>
     </div>
-    <textarea id="ask-prompt" placeholder="Ask anything or describe a coding task..."></textarea>
+    <textarea id="ask-prompt" placeholder="Continue working from your seeded context or ask any coding task..."></textarea>
     <div class="reply-box" id="reply-box">
       <div class="reply-meta" id="reply-meta"></div>
       <div id="reply-text"></div>
     </div>
   </div>
 
+  <!-- AUTONOMOUS TEAM PROJECTS -->
+  <div class="section-head">
+    <h2>Autonomous Team Projects (ECC Skills · Parallel Worktrees · Tier-1 Sign-Off)</h2>
+    <span class="tag" id="team-msg">Uses active seeded context automatically</span>
+  </div>
+  <div class="box" style="margin-bottom:12px">
+    <div class="row" style="margin-bottom:0">
+      <input type="text" id="proj-name" placeholder="Project name (e.g. Auth Refactor)">
+      <input type="text" id="proj-repo" placeholder="Local repo folder path (e.g. C:\Projects\MyApp)">
+      <input type="text" id="proj-goal" placeholder="High-level project goal">
+      <button class="primary" id="btn-create-proj" onclick="createTeamProject()">Create Project</button>
+    </div>
+  </div>
+  <div id="projects-table" class="empty">No autonomous projects yet.</div>
+
+  <!-- NEEDS ELI ONLY INBOX -->
+  <div class="section-head">
+    <h2>Needs Eli ONLY — Escalation Inbox</h2>
+    <span class="tag" id="esc-count">0 open</span>
+  </div>
+  <div id="escalations-box" class="empty">No escalations awaiting Eli — Tier-1 autonomous gates are green.</div>
+
+  <!-- AI ENGINES & HUD -->
   <div class="section-head">
     <h2>AI Engines (5-Engine Fleet)</h2>
-    <span class="tag" id="ready-count">checking…</span>
+    <div class="actions">
+      <button onclick="engineAction('/api/engines/opencode/start', this)">Start OpenCode</button>
+      <button onclick="engineAction('/api/engines/opencode/qualify', this)">Qualify OpenCode</button>
+      <button onclick="engineAction('/api/engines/deepai/start', this)">Start DeepAI</button>
+      <span class="tag" id="ready-count">checking…</span>
+    </div>
   </div>
   <div class="grid" id="engines"></div>
 
   <div class="section-head">
-    <h2>Autonomous Team &amp; Command Center HUD</h2>
+    <h2>Command Center HUD</h2>
     <span class="tag" id="center-meta">SQLite WAL · Read-only board verification</span>
   </div>
   <div class="grid" id="center-cards"></div>
 
   <div class="section-head">
-    <h2>Needs Eli ONLY — Escalation Inbox</h2>
-    <span class="tag" id="esc-count">0 open</span>
-  </div>
-  <div id="escalations-box" class="empty">No escalations awaiting human approval.</div>
-
-  <div class="section-head">
-    <h2>Live Activity</h2>
+    <h2>Live Activity &amp; Recent Runs</h2>
     <span class="tag">Updates every 2s</span>
   </div>
   <div class="grid" id="activity"></div>
   <div id="active-list" style="margin-top:10px"></div>
-
-  <div class="section-head">
-    <h2>Recent Runs</h2>
+  <div style="margin-top:10px">
+    <table>
+      <thead>
+        <tr><th>Run</th><th>Status</th><th>Engine / Model</th><th>Task</th><th>Time</th><th>Prompt &amp; Preview</th></tr>
+      </thead>
+      <tbody id="runs"></tbody>
+    </table>
   </div>
-  <table>
-    <thead>
-      <tr><th>Run</th><th>Status</th><th>Engine / Model</th><th>Task</th><th>Time</th><th>Prompt &amp; Preview</th></tr>
-    </thead>
-    <tbody id="runs"></tbody>
-  </table>
 
   <div class="section-head">
     <h2>Live Event Log</h2>
@@ -250,12 +353,15 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
+let currentAgentFilter = 'all';
+const selectedSpecs = new Set();
+
 function statusBadge(st) {
   const s = String(st || '').toLowerCase();
-  if (s === 'healthy') return ['Ready', 'ok', 'on'];
-  if (s === 'auth_required') return ['Login Needed', 'warn', 'warn'];
+  if (s === 'healthy' || s === 'completed') return ['Ready', 'ok', 'on'];
+  if (s === 'auth_required' || s === 'needs_eli' || s === 'running') return [s.replace('_',' '), 'warn', 'warn'];
   if (s === 'not_installed') return ['Not Installed', 'muted', ''];
-  return ['Offline', 'err', 'off'];
+  return [s || 'Offline', 'err', 'off'];
 }
 
 function toggleGuide() { $('guide').classList.toggle('open'); }
@@ -273,6 +379,142 @@ async function get(path) {
   catch { return {}; }
 }
 
+async function postJson(path, body = {}) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-HarnessXGate-Token': DASH_TOKEN},
+    body: JSON.stringify(body)
+  });
+  return await r.json();
+}
+
+function updateContextBadge() {
+  const txt = ($('seeded-brief').value || '').trim();
+  const badge = $('ask-context-badge');
+  if (txt) {
+    badge.innerHTML = `<span class="badge ok">Seeded Context Attached (${txt.length} chars)</span> · Ctrl+Enter to run`;
+  } else {
+    badge.textContent = 'No seeded context attached · Ctrl+Enter to run';
+  }
+}
+
+function setAgentFilter(agent, btn) {
+  currentAgentFilter = agent;
+  document.querySelectorAll('#agent-filters button[data-agent]').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  loadConversations();
+}
+
+function toggleSpec(spec, checked) {
+  if (checked) selectedSpecs.add(spec);
+  else selectedSpecs.delete(spec);
+}
+
+async function loadConversations() {
+  const data = await get(`/api/conversations?agent=${encodeURIComponent(currentAgentFilter)}&limit=30`);
+  const counts = data.counts || {};
+  const summary = Object.entries(counts).filter(([,v]) => v > 0).map(([k,v]) => `${k}: ${v}`).join(' · ') || 'none found';
+  $('convo-counts').textContent = `${data.total || 0} shown (${summary})`;
+  const convs = data.conversations || [];
+  if (!convs.length) {
+    $('convo-list').innerHTML = '<div class="empty" style="padding:12px">No conversations found for this agent filter.</div>';
+    return;
+  }
+  $('convo-list').innerHTML = convs.map(c => {
+    const checked = selectedSpecs.has(c.source_spec) ? 'checked' : '';
+    const sub = [c.updated_at ? c.updated_at.slice(0,16).replace('T',' ') : '', c.cwd || ''].filter(Boolean).join(' · ');
+    return `<label class="convo-item">
+      <input type="checkbox" data-spec="${esc(c.source_spec)}" ${checked} onchange="toggleSpec(this.dataset.spec, this.checked)">
+      <div style="min-width:0;flex:1">
+        <div class="convo-title"><span class="badge gold" style="margin-right:6px">${esc(c.agent)}</span>${esc(c.title)}</div>
+        <div class="convo-sub mono">${esc(sub || c.id)}</div>
+      </div>
+    </label>`;
+  }).join('');
+}
+
+async function seedSelectedContext() {
+  const sources = Array.from(selectedSpecs);
+  const extra = $('extra-file-source').value.trim();
+  if (extra) sources.push(extra.includes(':') && !extra.match(/^[A-Za-z]:[\\/]/) ? extra : `file:${extra}`);
+  if (!sources.length) {
+    $('seed-status').textContent = 'Pick at least one conversation checkbox (or enter a file path) first.';
+    return;
+  }
+  const btn = $('btn-seed');
+  btn.disabled = true; btn.textContent = 'Distilling…';
+  $('seed-status').textContent = `Redacting & distilling ${sources.length} conversation(s) via FreeLLMAPI…`;
+  try {
+    const res = await postJson('/api/context/seed', {
+      sources,
+      goal: $('seed-goal').value.trim(),
+      use_freellmapi: true
+    });
+    if (res.ok) {
+      $('seeded-brief').value = res.brief || '';
+      $('seed-status').textContent = `Distilled via ${res.distiller} (${res.sources_loaded} source(s), ${res.redactions_applied} secret redactions). Ready to continue!`;
+      updateContextBadge();
+    } else {
+      $('seed-status').textContent = `Seeding failed: ${res.error || 'unknown error'}`;
+    }
+  } catch (err) {
+    $('seed-status').textContent = `Seeding error: ${err}`;
+  } finally {
+    btn.disabled = false; btn.textContent = 'Seed & Distill (FreeLLMAPI)';
+  }
+}
+
+function clearSeededContext() {
+  selectedSpecs.clear();
+  $('seeded-brief').value = '';
+  $('seed-status').textContent = 'Context cleared.';
+  updateContextBadge();
+  loadConversations();
+}
+
+async function createTeamProject() {
+  const name = $('proj-name').value.trim();
+  const repo_path = $('proj-repo').value.trim() || '.';
+  const goal = $('proj-goal').value.trim();
+  if (!name) { $('team-msg').textContent = 'Enter a project name first.'; return; }
+  const btn = $('btn-create-proj');
+  btn.disabled = true; btn.textContent = 'Creating…';
+  try {
+    const res = await postJson('/api/team/projects/create', {
+      name,
+      repo_path,
+      goal,
+      context_brief: $('seeded-brief').value.trim()
+    });
+    if (res.ok) {
+      $('team-msg').textContent = `Created project ${res.project.id} (branch ${res.project.target_branch})`;
+      $('proj-name').value = '';
+      refresh(false);
+    } else {
+      $('team-msg').textContent = `Error: ${res.error || 'failed'}`;
+    }
+  } finally {
+    btn.disabled = false; btn.textContent = 'Create Project';
+  }
+}
+
+async function planTeamProject(pid, defaultGoal) {
+  const goal = $('proj-goal').value.trim() || defaultGoal || 'Plan project milestones';
+  $('team-msg').textContent = `Planning DAG for ${pid} via Tier-1 Neon Brain…`;
+  const res = await postJson('/api/team/projects/plan', {project_id: pid, goal});
+  $('team-msg').textContent = res.ok
+    ? `Planned ${(res.missions || []).length} mission(s) for ${pid} (${res.planner_source})`
+    : `Plan failed: ${res.error || 'unknown'}`;
+  refresh(false);
+}
+
+async function runTeamProject(pid) {
+  $('team-msg').textContent = `Launching parallel worktree team for ${pid}…`;
+  const res = await postJson('/api/team/projects/run', {project_id: pid, max_workers: 3});
+  $('team-msg').textContent = res.ok ? `Team running in background for ${pid} — watch Live Activity & Escalations!` : `Run failed: ${res.error}`;
+  refresh(false);
+}
+
 async function refreshCatalog() {
   const btn = $('btn-catalog');
   btn.disabled = true; btn.textContent = 'Syncing…';
@@ -284,12 +526,19 @@ async function refreshCatalog() {
   }
 }
 
+async function engineAction(url, btn) {
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Working…';
+  try {
+    await fetch(url, {method: 'POST', headers: {'X-HarnessXGate-Token': DASH_TOKEN}});
+  } finally {
+    btn.disabled = false; btn.textContent = old;
+    refresh(true);
+  }
+}
+
 async function resolveEscalation(id) {
-  await fetch('/api/team/escalations/resolve', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json', 'X-HarnessXGate-Token': DASH_TOKEN},
-    body: JSON.stringify({escalation_id: id, resolution: 'approved_by_operator'})
-  });
+  await postJson('/api/team/escalations/resolve', {escalation_id: id, resolution: 'approved_by_operator'});
   refresh(false);
 }
 
@@ -299,9 +548,9 @@ async function refresh(forceHealth = false) {
   const [state, health, center] = await Promise.all([
     get('/api/status'),
     get(forceHealth ? '/api/health?force=1' : '/api/health'),
-    get('/api/center')
+    get(forceHealth ? '/api/center?force=1' : '/api/center')
   ]);
-  if (forceHealth) { btn.disabled = false; btn.textContent = 'Refresh Engines'; }
+  if (forceHealth) { btn.disabled = false; btn.textContent = 'Refresh All'; }
   $('clock').textContent = new Date().toLocaleTimeString();
 
   const engines = Object.entries(health).filter(([k]) => k !== 'error');
@@ -352,6 +601,21 @@ async function refresh(forceHealth = false) {
       <div class="status">${ocq.qualified ? 'OC Qualified' : 'OC Canary Needed'}</div>
       <div class="meta">Sandbox: ${esc(sb.available ? (sb.runtime || 'ready') : 'worktree-only')} · Boards RO: ${esc((center.boards || {}).readonly_verified)}</div>
     </div>`;
+
+  const projs = team.projects || [];
+  $('projects-table').innerHTML = projs.length
+    ? `<table><thead><tr><th>Project</th><th>Status</th><th>Target Branch</th><th>Context</th><th>Actions</th></tr></thead><tbody>` +
+      projs.map(p => `<tr>
+        <td><b>${esc(p.name)}</b><div class="tag mono">${esc(p.id)} · ${esc(p.repo_path)}</div></td>
+        <td><span class="badge ${p.status === 'completed' ? 'ok' : p.status === 'needs_eli' ? 'warn' : 'gold'}">${esc(p.status)}</span></td>
+        <td class="mono">${esc(p.target_branch)}</td>
+        <td>${p.context_brief ? `<span class="badge ok">${p.context_brief.length} chars</span>` : '<span class="tag">none</span>'}</td>
+        <td style="white-space:nowrap">
+          <button data-pid="${esc(p.id)}" data-pname="${esc(p.name)}" onclick="planTeamProject(this.dataset.pid, this.dataset.pname)">Plan DAG</button>
+          <button class="primary" data-pid="${esc(p.id)}" onclick="runTeamProject(this.dataset.pid)">Run Team</button>
+        </td>
+      </tr>`).join('') + `</tbody></table>`
+    : `<div class="empty">No autonomous projects yet — create one above (your seeded context attaches automatically).</div>`;
 
   const escs = team.escalations || [];
   $('esc-count').textContent = `${escs.length} open`;
@@ -426,12 +690,12 @@ async function runPrompt() {
   $('reply-meta').textContent = 'Routing through HarnessXGate v2…';
   $('reply-text').textContent = '';
   try {
-    const res = await fetch('/api/ask', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json', 'X-HarnessXGate-Token': DASH_TOKEN},
-      body: JSON.stringify({prompt, task: $('ask-task').value, engine: $('ask-engine').value})
+    const data = await postJson('/api/ask', {
+      prompt,
+      context_brief: $('seeded-brief').value.trim(),
+      task: $('ask-task').value,
+      engine: $('ask-engine').value
     });
-    const data = await res.json();
     if (data.ok) {
       const fo = (data.failover_from || []).length ? ` · auto-switched after ${data.failover_from.length} retry` : '';
       $('reply-meta').textContent = `Answered by ${data.engine} / ${data.model} in ${data.elapsed_s}s${fo}`;
@@ -454,10 +718,22 @@ async function clearLog() {
   refresh(false);
 }
 
+async function quitApp() {
+  const btn = $('btn-quit');
+  if (btn) { btn.disabled = true; btn.textContent = 'Stopping…'; }
+  try {
+    await fetch('/api/shutdown', {method: 'POST', headers: {'X-HarnessXGate-Token': DASH_TOKEN}});
+  } catch {}
+  try { window.close(); } catch {}
+  document.body.innerHTML = '<div style="padding:48px;text-align:center;color:#94908a;font:15px system-ui">HarnessXGate stopped cleanly. You can close this window.</div>';
+}
+
+$('seeded-brief').addEventListener('input', updateContextBadge);
 $('ask-prompt').addEventListener('keydown', e => {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) runPrompt();
 });
 
+loadConversations();
 refresh(false);
 setInterval(() => refresh(false), 2000);
 </script>
@@ -534,10 +810,22 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/skills":
             self._send(json.dumps(skills.SkillPackRegistry().summary(), indent=2, ensure_ascii=False), "application/json")
         elif path == "/api/center":
-            snap = command_center.get_command_center_snapshot(check_readonly=True, include_health=False)
+            force = qs.get("force", ["0"])[0] == "1"
+            snap = get_center(force=force)
             self._send(json.dumps(snap, indent=2, ensure_ascii=False), "application/json")
+        elif path == "/api/conversations":
+            agent = (qs.get("agent", ["all"])[0] or "all").strip().lower()
+            try:
+                limit = max(1, min(int(qs.get("limit", ["25"])[0]), 60))
+            except ValueError:
+                limit = 25
+            res = context_seeder.list_all_conversations(agent=agent, limit=limit)
+            self._send(json.dumps(res, indent=2, ensure_ascii=False), "application/json")
         elif path == "/api/team/projects":
             self._send(json.dumps({"ok": True, "projects": router.get_store().list_projects()}, indent=2, ensure_ascii=False), "application/json")
+        elif path == "/api/team/missions":
+            pid = (qs.get("project_id", [""])[0] or "").strip() or None
+            self._send(json.dumps({"ok": True, "missions": router.get_store().list_missions(project_id=pid)}, indent=2, ensure_ascii=False), "application/json")
         elif path == "/api/team/escalations":
             status_f = qs.get("status", ["open"])[0]
             self._send(
@@ -576,11 +864,111 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             router.clear_events()
             self._send('{"ok": true}', "application/json")
             return
+        if path == "/api/shutdown":
+            if not self._post_guard_ok():
+                return
+            self._send('{"ok": true, "message": "Shutting down HarnessXGate"}', "application/json")
+            srv = _ACTIVE_SERVER
+            if srv is not None:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+            return
         if path == "/api/catalog/refresh":
             if not self._post_guard_ok():
                 return
             res = router.refresh_model_catalog()
             self._send(json.dumps(res, ensure_ascii=False), "application/json")
+            return
+        if path == "/api/engines/opencode/start":
+            if not self._post_guard_ok():
+                return
+            res = router.start_opencode_service()
+            self._send(json.dumps(res, ensure_ascii=False), "application/json")
+            return
+        if path == "/api/engines/opencode/qualify":
+            if not self._post_guard_ok():
+                return
+            res = sandbox.run_opencode_canary()
+            self._send(json.dumps(res, ensure_ascii=False), "application/json")
+            return
+        if path == "/api/engines/deepai/start":
+            if not self._post_guard_ok():
+                return
+            res = router.start_deepai_server()
+            self._send(json.dumps(res, ensure_ascii=False), "application/json")
+            return
+        if path == "/api/context/seed":
+            if not self._post_guard_ok():
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            raw_sources = body.get("sources")
+            if not isinstance(raw_sources, list) or not raw_sources:
+                self._send('{"ok": false, "error": "sources list is required"}', "application/json", status=400)
+                return
+            res = context_seeder.seed_project_context(
+                sources=[str(s) for s in raw_sources[:12]],
+                goal=str(body.get("goal") or ""),
+                project_id=body.get("project_id"),
+                use_freellmapi=bool(body.get("use_freellmapi", True)),
+            )
+            self._send(json.dumps(res, ensure_ascii=False), "application/json")
+            return
+        if path == "/api/team/projects/create":
+            if not self._post_guard_ok():
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            name = str(body.get("name") or "").strip()
+            if not name:
+                self._send('{"ok": false, "error": "Project name is required"}', "application/json", status=400)
+                return
+            res = team.create_project(
+                name=name,
+                repo_path=str(body.get("repo_path") or _dashboard_workdir()),
+                target_branch=body.get("target_branch"),
+                automerge_main=bool(body.get("automerge_main", False)),
+                context_brief=str(body.get("context_brief") or ""),
+                context_sources=body.get("context_sources"),
+            )
+            self._send(json.dumps(res, ensure_ascii=False), "application/json")
+            return
+        if path == "/api/team/projects/plan":
+            if not self._post_guard_ok():
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            pid = str(body.get("project_id") or "").strip()
+            if not pid:
+                self._send('{"ok": false, "error": "project_id is required"}', "application/json", status=400)
+                return
+            res = team.plan_project(
+                project_id=pid,
+                goal=str(body.get("goal") or ""),
+                missions_spec=body.get("missions"),
+                use_brain=not bool(body.get("missions")),
+            )
+            self._send(json.dumps(res, ensure_ascii=False), "application/json")
+            return
+        if path == "/api/team/projects/run":
+            if not self._post_guard_ok():
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            pid = str(body.get("project_id") or "").strip()
+            if not pid or not router.get_store().get_project(pid):
+                self._send('{"ok": false, "error": "Unknown project_id"}', "application/json", status=404)
+                return
+            max_w = max(1, min(int(body.get("max_workers", 3)), 6))
+            threading.Thread(
+                target=team.run_project,
+                kwargs={"project_id": pid, "max_workers": max_w, "headless_review": True},
+                daemon=True,
+            ).start()
+            self._send(json.dumps({"ok": True, "project_id": pid, "status": "started"}), "application/json")
             return
         if path == "/api/team/escalations/resolve":
             if not self._post_guard_ok():
@@ -605,6 +993,8 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             if not prompt:
                 self._send('{"ok": false, "error": "Prompt is required"}', "application/json", status=400)
                 return
+            ctx_brief = str(body.get("context_brief") or "").strip()
+            effective_prompt = f"## Seeded Prior Context\n{ctx_brief[:4500]}\n\n## Current Request\n{prompt}" if ctx_brief else prompt
             engine = str(body.get("engine", "auto"))
             task = str(body.get("task", "auto"))
             if engine not in {"auto", "opencode", "copilot", "freellmapi", "deepai", "ollama"}:
@@ -612,7 +1002,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             if task not in {"auto", "quick", "code", "deep", "review"}:
                 task = "auto"
             res = router.dispatch_ask(
-                prompt=prompt,
+                prompt=effective_prompt,
                 engine=engine,
                 task=task,
                 workdir=_dashboard_workdir(),
@@ -625,16 +1015,29 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         self._send('{"error": "Not found"}', "application/json", status=404)
 
 
-def run_server(host: str = "127.0.0.1", port: int = 7878) -> int:
-    global _RUN_TOKEN
+def run_server(
+    host: str = "127.0.0.1",
+    port: int = 7878,
+    *,
+    on_ready: Any | None = None,
+) -> int:
+    global _RUN_TOKEN, _ACTIVE_SERVER
     _RUN_TOKEN = os.environ.get("HARNESSXGATE_DASHBOARD_TOKEN", "").strip() or secrets.token_urlsafe(24)
     server = http.server.ThreadingHTTPServer((host, port), DashboardHandler)
-    print(f"HarnessXGate v{__version__} Command Center running at http://{host}:{port}  (Ctrl+C to stop)")
+    _ACTIVE_SERVER = server
+    actual_port = int(server.server_address[1])
+    try:
+        print(f"HarnessXGate v{__version__} Command Center running at http://{host}:{actual_port}  (Ctrl+C to stop)")
+    except Exception:
+        pass
+    if callable(on_ready):
+        threading.Thread(target=on_ready, args=(actual_port,), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        _ACTIVE_SERVER = None
         server.server_close()
     return 0
 
