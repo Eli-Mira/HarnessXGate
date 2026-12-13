@@ -85,20 +85,22 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "fleet_context_seed",
-        "description": "Ingest prior OpenCode/Copilot/DeepAI/Antigravity/Markdown sessions, strip secrets/PII, and distill a compact PROJECT_BRIEF using FreeLLMAPI (with offline fallback).",
+        "description": "List recent conversations across Antigravity, Hermes (Lain), Copilot CLI, DeepAI Code, OpenCode, and Claude Code, OR ingest & distill them into a redacted PROJECT_BRIEF using FreeLLMAPI.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "action": {"type": "string", "enum": ["seed", "list"], "default": "seed"},
+                "agent": {"type": "string", "enum": ["all", "antigravity", "hermes", "copilot", "deepai", "opencode", "claude"], "default": "all"},
+                "limit": {"type": "integer", "default": 20},
                 "sources": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Specs like opencode:latest, copilot:latest, deepai:latest, transcript:<path>, file:<path>, raw:<text>",
+                    "description": "Specs like antigravity:latest, hermes:latest, copilot:latest, deepai:latest, opencode:latest, claude:latest, transcript:<path>, file:<path>, raw:<text>",
                 },
                 "goal": {"type": "string", "default": ""},
                 "project_id": {"type": "string"},
                 "use_freellmapi": {"type": "boolean", "default": True},
             },
-            "required": ["sources"],
         },
     },
     {
@@ -222,6 +224,11 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "brain_profiles": router.get_brain_profiles(),
         }
     if name == "fleet_context_seed":
+        if str(args.get("action", "seed")) == "list":
+            return context_seeder.list_all_conversations(
+                agent=str(args.get("agent", "all")),
+                limit=int(args.get("limit", 20)),
+            )
         return context_seeder.seed_project_context(
             sources=[str(s) for s in (args.get("sources") or [])],
             goal=str(args.get("goal", "")),
