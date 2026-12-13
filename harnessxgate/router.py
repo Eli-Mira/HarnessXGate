@@ -169,7 +169,7 @@ OPENCODE_TASK_LADDERS: dict[str, list[str]] = {
         "opencode/hy4-flash-free",
         "opencode/nemotron-3.5-lightning-free",
         "opencode/mimo-v2.6-flash-free",
-        "opencode/flint-40b-free",
+        "opencode/flint-v1.1-free",
         "opencode/tidepool-alpha-free",
     ],
     "code": [
@@ -179,31 +179,32 @@ OPENCODE_TASK_LADDERS: dict[str, list[str]] = {
         "opencode/iceman-free",
         "opencode/mimo-v2.6-flash-free",
         "opencode/nemotron-3.5-super-vl-free",
+        "opencode/muse-ember-1.1-free",
     ],
     "deep": [
         "opencode/deepseek-v4.1-flash-free",
         "opencode/nemotron-3.5-super-vl-free",
         "opencode/big-pickle",
-        "opencode/beam-free",
-        "opencode/longcat-2.5-free",
+        "opencode/subq-savant-1.4-free",
+        "opencode/seaglass-alpha-free",
         "opencode/iceman-free",
     ],
     "review": [
         "opencode/deepseek-v4.1-flash-free",
         "opencode/big-pickle",
         "opencode/nemotron-3.5-super-vl-free",
-        "opencode/beam-free",
-        "opencode/flint-40b-free",
+        "opencode/subq-savant-1.4-free",
+        "opencode/flint-v1.1-free",
     ],
 }
 
 COPILOT_MODEL_FALLBACKS: list[str | None] = [None, "mai-code-2-flash", "gpt-6-luna"]
 
 DEEPAI_TASK_LADDERS: dict[str, list[str]] = {
-    "quick": ["glm-5.3-flash", "deepseek-v4.1-flash", "mimo-2.6-flash", "qwen-3.8-flash", "minimax-m3.1-flash"],
-    "code": ["glm-5.3-flash", "deepseek-v4.1-flash", "qwen-3.8-flash", "mimo-2.6-flash", "minimax-m3.1-flash"],
-    "deep": ["deepseek-v4.1-flash", "glm-5.3-flash", "minimax-m3", "glm-5.3", "kimi-k3.1-pro"],
-    "review": ["deepseek-v4.1-flash", "glm-5.3", "kimi-k3.1-pro", "minimax-m3"],
+    "quick": ["glm-5.3-flash", "deepseek-v4.1-flash", "mimo-2.6-flash", "qwen-3.8-flash", "minimax-m3.1-flash", "muse-ember"],
+    "code": ["glm-5.3-flash", "deepseek-v4.1-flash", "qwen-3.8-flash", "mimo-2.6-pro", "minimax-m3.1-flash", "gpt-6-luna"],
+    "deep": ["deepseek-v4.1-flash", "glm-5.3-flash", "claude-haiku-5-5", "mimo-2.6-pro", "inkling-2-mini", "glyph-cluster"],
+    "review": ["deepseek-v4.1-flash", "claude-haiku-5-5", "gpt-6-luna", "mimo-2.6-pro", "glm-5.3-flash"],
 }
 
 FREELLMAPI_TASK_LADDERS: dict[str, list[str]] = {
@@ -495,27 +496,30 @@ def _detect_wsl_opencode() -> tuple[str | None, str | None, str | None]:
     cfg = load_user_config()
     distro = str(os.environ.get("HARNESSXGATE_WSL_DISTRO") or os.environ.get("FLEET_WSL_DISTRO") or cfg.get("wsl_distro") or "").strip()
     distros = [distro] if distro else ["Debian", "Ubuntu"]
+    # Prefer native Linux `$HOME/.opencode/bin/opencode` over Windows `/mnt/c/...` npm shims exposed via WSL PATH interop.
+    probe_sh = 'if [ -x "$HOME/.opencode/bin/opencode" ]; then echo "$HOME/.opencode/bin/opencode"; else command -v opencode | grep -v "^/mnt/"; fi'
     for d in distros:
         try:
             proc = subprocess.run(
-                ["wsl", "-d", d, "--", "sh", "-lc", 'command -v opencode || [ -x "$HOME/.opencode/bin/opencode" ] && echo "$HOME/.opencode/bin/opencode"'],
+                ["wsl", "-d", d, "--", "sh", "-lc", probe_sh],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=4.0,
+                timeout=5.0,
             )
             bin_path = (proc.stdout or "").strip().splitlines()
             if proc.returncode == 0 and bin_path and bin_path[0].startswith("/"):
+                oc_bin = bin_path[0].strip()
                 svc = subprocess.run(
-                    ["wsl", "-d", d, "--", bin_path[0], "service", "status"],
+                    ["wsl", "-d", d, "--", oc_bin, "service", "status"],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    timeout=4.0,
+                    timeout=5.0,
                 )
                 url = (svc.stdout or "").strip().splitlines()
                 svc_url = url[0].strip() if svc.returncode == 0 and url and url[0].startswith("http") else None
-                return d, bin_path[0].strip(), svc_url
+                return d, oc_bin, svc_url
         except Exception:
             continue
     return None, None, None
@@ -532,17 +536,65 @@ def _resolve_opencode_runtime() -> dict[str, Any]:
 
     if platform.system() == "Windows":
         distro, wsl_bin, wsl_url = _detect_wsl_opencode()
-        if distro and wsl_bin and wsl_url:
-            return {"mode": "wsl", "distro": distro, "bin": wsl_bin, "url": url_override or wsl_url}
+        # Prefer WSL native Linux binary (v2.x+) whenever installed, even if daemon needs starting.
+        if distro and wsl_bin:
+            return {"mode": "wsl", "distro": distro, "bin": wsl_bin, "url": url_override or wsl_url or "http://127.0.0.1:49374"}
         if native:
             return {"mode": "native", "bin": native, "url": url_override or "http://127.0.0.1:49374"}
-        if distro and wsl_bin:
-            return {"mode": "wsl", "distro": distro, "bin": wsl_bin, "url": url_override or "http://127.0.0.1:49374"}
         return {"mode": "none", "bin": None, "url": None}
 
     if native:
         return {"mode": "native", "bin": native, "url": url_override or "http://127.0.0.1:49374"}
     return {"mode": "none", "bin": None, "url": None}
+
+
+def start_opencode_service() -> dict[str, Any]:
+    """Start the local OpenCode background service (WSL or native)."""
+    rt = _resolve_opencode_runtime()
+    if rt["mode"] == "none" or not rt["bin"]:
+        return {"ok": False, "error": "OpenCode CLI not installed"}
+    cmd = (
+        ["wsl", "-d", rt["distro"], "--", rt["bin"], "service", "start"]
+        if rt["mode"] == "wsl"
+        else [rt["bin"], "service", "start"]
+    )
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
+        out = (proc.stdout or proc.stderr or "").strip()
+        return {"ok": proc.returncode == 0, "mode": rt["mode"], "output": out[:300], "health": check_opencode_health()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _resolve_deepai_cli() -> str | None:
+    home = pathlib.Path.home()
+    for cand in (
+        home / ".deepai-code" / "bin" / ("deepai.cmd" if platform.system() == "Windows" else "deepai"),
+        shutil.which("deepai"),
+    ):
+        if cand and pathlib.Path(str(cand)).exists():
+            return str(cand)
+    return None
+
+
+def start_deepai_server(port: int = 6299) -> dict[str, Any]:
+    """Launch the headless DeepAI Code server if installed and not already reachable."""
+    cli = _resolve_deepai_cli()
+    if not cli:
+        return {"ok": False, "error": "DeepAI Code CLI (`~/.deepai-code/bin/deepai.cmd`) not found"}
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        subprocess.Popen(
+            [cli, "start", "--port", str(port), "--no-browser", "--mode", "desktop"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+        time.sleep(3.5)
+        return {"ok": True, "cli": cli, "health": check_deepai_health()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def _get_opencode_service_auth(rt: dict[str, Any]) -> str | None:
@@ -831,6 +883,20 @@ def check_opencode_health() -> dict[str, Any]:
         result["version"] = ver[0].strip() if ver else None
         result["status"] = "healthy" if proc.returncode == 0 else "down"
         result["configured_ladder_count"] = sum(len(v) for v in OPENCODE_TASK_LADDERS.values())
+        if proc.returncode == 0:
+            try:
+                mcmd = (
+                    ["wsl", "-d", rt["distro"], "--", rt["bin"], "models"]
+                    if rt["mode"] == "wsl"
+                    else [rt["bin"], "models"]
+                )
+                mproc = subprocess.run(mcmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6.0)
+                if mproc.returncode == 0:
+                    live_m = [ln.strip().split()[0] for ln in mproc.stdout.splitlines() if ln.strip().startswith("opencode/")]
+                    result["models"] = live_m
+                    result["model_count"] = len(live_m)
+            except Exception:
+                pass
     except Exception as exc:
         result["status"] = "down"
         result["error"] = str(exc)
@@ -991,16 +1057,32 @@ def check_deepai_health() -> dict[str, Any]:
     chosen = active or auth_blocked
     theos_map = chosen["theos"] if chosen else {}
     status = "healthy" if active else ("auth_required" if auth_blocked else "not_installed" if not configs else "down")
+    cli_bin = _resolve_deepai_cli()
+    cli_ver: str | None = None
+    if cli_bin:
+        try:
+            vp = subprocess.run([cli_bin, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0)
+            lines = (vp.stdout or vp.stderr or "").strip().splitlines()
+            if vp.returncode == 0 and lines:
+                cli_ver = lines[0].strip()
+        except Exception:
+            pass
     return {
         "engine": "deepai",
         "status": status,
+        "version": cli_ver,
+        "cli": cli_bin,
         "base_url": chosen["entry"]["base_url"] if chosen else None,
-        "model_count": chosen["entry"]["model_count"] if chosen else 0,
+        "model_count": chosen["entry"]["model_count"] if chosen else (len(configs[0].get("models", [])) if configs else 0),
         "zero_theos_models": [m for m, cost in theos_map.items() if cost == 0],
         "paid_theos_models": {m: cost for m, cost in theos_map.items() if cost > 0},
-        "models": chosen["models"] if chosen else [],
+        "models": chosen["models"] if chosen else (configs[0].get("models", []) if configs else []),
         "discovered_configs": endpoints,
-        "setup_hint": "Optional DeepAI Code proxy (set T3CODE_PORT or DEEPAI_MODELS_JSON).",
+        "setup_hint": (
+            "DeepAI proxy reachable but needs account login in DeepAI Code Desktop."
+            if status == "auth_required"
+            else "Start DeepAI Code Desktop (or click Start DeepAI Server in HarnessXGate)."
+        ),
     }
 
 
