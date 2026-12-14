@@ -1,8 +1,10 @@
 # HarnessXGate
 
-**Free AI multi-engine router, live web dashboard, and MCP server — zero dependencies, one command to install.**
+Multi-engine model router, local web dashboard, CLI (`hxg`), and stdio MCP server built on the Python standard library with zero external runtime dependencies.
 
-Built so anyone (even without an expensive AI subscription) can combine free AI engines (**OpenCode**, **GitHub Copilot CLI**, **FreeLLMAPI / OpenAI-compatible APIs**, and **Ollama**) behind one simple web page, one CLI (`hxg`), and one MCP tool. When one model hits a rate limit or goes offline, HarnessXGate automatically switches to the next best free model without stopping your work.
+Combine OpenCode, GitHub Copilot CLI, FreeLLMAPI / OpenAI-compatible endpoints, and Ollama behind one dashboard, one CLI, and one MCP server. When an engine hits a rate limit or goes offline, HarnessXGate tracks the cooldown and fails over automatically to the next healthy route.
+
+> **Requirements:** Python 3.10+ (standard library only).
 
 ---
 
