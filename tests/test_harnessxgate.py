@@ -60,11 +60,51 @@ class TestHarnessXGate(unittest.TestCase):
         self.assertEqual(st["recent_runs"][0]["failovers"], 2)
         self.assertTrue(any("DONE" in e for e in st["recent_events"]))
 
+    def test_freellmapi_attempt_capped_and_cooldown_on_generic_failure(self) -> None:
+        seen = {}
+
+        def fake_ask(prompt, model, timeout=90.0, task="code"):
+            seen["timeout"] = timeout
+            raise RuntimeError("connection reset")
+
+        with (
+            mock.patch.object(router, "ask_freellmapi", side_effect=fake_ask),
+            mock.patch.object(router.get_store(), "set_model_cooldown") as cooldown,
+        ):
+            res = router.dispatch_ask(prompt="hello", engine="freellmapi", task="quick", timeout=120)
+
+        self.assertFalse(res["ok"])
+        self.assertAlmostEqual(seen["timeout"], router.FREELLMAPI_ATTEMPT_TIMEOUT_S)
+        self.assertTrue(
+            any(c[0][2] == router.FREELLMAPI_FAILURE_COOLDOWN_S for c in cooldown.call_args_list),
+            "generic failure should set a short cooldown",
+        )
+
     def test_opencode_task_ladders_have_no_fake_freemodel(self) -> None:
         for task, models in router.OPENCODE_TASK_LADDERS.items():
             self.assertTrue(models, f"Empty ladder for {task}")
             for m in models:
                 self.assertFalse(m.startswith("freemodel/"), f"Fake provider found: {m}")
+
+    def test_opencode_ladders_include_every_free_model(self) -> None:
+        for task, models in router.OPENCODE_TASK_LADDERS.items():
+            for m in router.OPENCODE_STRONG_MODELS + router.OPENCODE_FREE_MODELS:
+                self.assertIn(m, models, f"{m} missing from {task} ladder")
+
+    def test_opencode_failover_reaches_free_model_missing_from_curated_ladder(self) -> None:
+        seen: list[str] = []
+        target = "opencode/deepseek-v4.1-flash-free"
+
+        def fake(prompt, model, workdir, timeout=120.0, agentic=False):
+            seen.append(model)
+            if model != target:
+                raise RuntimeError("boom")
+            return {"ok": True, "reply": "HXG_OK"}
+
+        with mock.patch.object(router, "ask_opencode", side_effect=fake):
+            res = router.dispatch_ask(prompt="hi", engine="opencode", task="quick", failover=True, timeout=30)
+        self.assertTrue(res["ok"])
+        self.assertIn(target, seen)
 
     def test_mcp_stdio_initialize_list_and_status(self) -> None:
         in_data = "\n".join([
@@ -172,6 +212,12 @@ class TestHarnessXGate(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_deepai_failure_surfaces_upstream_error(self) -> None:
+        with mock.patch.object(router, "ask_deepai_http", return_value={"ok": False, "error": "HTTP 403: Model transport authentication required.", "model": None, "base_url": "http://127.0.0.1:63599"}):
+            res = router.dispatch_ask(prompt="hi", engine="deepai", task="quick", timeout=5)
+        self.assertFalse(res["ok"])
+        self.assertIn("transport authentication", res["error"])
 
     def test_no_hardcoded_personal_identifiers(self) -> None:
         forbidden = ["emadg", "elilain_secret", "Elsebaey", "medical_dms", "hugesystem"]
