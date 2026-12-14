@@ -369,7 +369,7 @@ def serve_stdio() -> int:
                     "jsonrpc": "2.0",
                     "id": msg_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(data, indent=2, ensure_ascii=False)}],
+                        "content": [{"type": "text", "text": json.dumps(data, indent=2, ensure_ascii=False, default=str)}],
                         "isError": data.get("ok") is False,
                     },
                 })

@@ -281,29 +281,36 @@ class TestHarnessXGateV2(unittest.TestCase):
         bf = snap["boards"]["projects"][0]["board_files"][0]
         self.assertEqual(bf["heuristic_first_fraction"], {"done": 12, "total": 20})
 
-        # Verify new dashboard routes & PWA manifest
+        # Verify new dashboard routes & PWA manifest without blocking on external WSL/network probes
+        fake_center = {
+            "ok": True,
+            "team": {"project_count": 0, "mission_count": 0, "open_escalation_count": 0},
+            "opencode_qualification": {"qualified": False, "reason": "test_stub"},
+            "boards": {"readonly_verified": True, "board_files_checked": 1, "projects": []},
+        }
         srv = dashboard.http.server.ThreadingHTTPServer(("127.0.0.1", 0), dashboard.DashboardHandler)
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(f"http://127.0.0.1:{port}/manifest.json", timeout=3) as r:
-                self.assertEqual(r.status, 200)
-                mf = json.loads(r.read().decode("utf-8"))
-                self.assertEqual(mf["display"], "standalone")
-            with opener.open(f"http://127.0.0.1:{port}/api/center", timeout=3) as r:
-                self.assertEqual(r.status, 200)
-                c = json.loads(r.read().decode("utf-8"))
-                self.assertIn("team", c)
-                self.assertIn("opencode_qualification", c)
-            with opener.open(f"http://127.0.0.1:{port}/api/catalog", timeout=3) as r:
-                self.assertEqual(r.status, 200)
-                self.assertEqual(r.headers.get("X-Frame-Options"), "DENY")
-                self.assertIn("frame-ancestors 'none'", r.headers.get("Content-Security-Policy", ""))
-                cat = json.loads(r.read().decode("utf-8"))
-                self.assertIn("neon", cat["brain_profiles"])
-                self.assertIn("sonnet_med", cat["brain_profiles"])
+            with mock.patch.object(dashboard, "get_center", return_value=fake_center):
+                with opener.open(f"http://127.0.0.1:{port}/manifest.json", timeout=3) as r:
+                    self.assertEqual(r.status, 200)
+                    mf = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(mf["display"], "standalone")
+                with opener.open(f"http://127.0.0.1:{port}/api/center", timeout=3) as r:
+                    self.assertEqual(r.status, 200)
+                    c = json.loads(r.read().decode("utf-8"))
+                    self.assertIn("team", c)
+                    self.assertIn("opencode_qualification", c)
+                with opener.open(f"http://127.0.0.1:{port}/api/catalog", timeout=3) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.headers.get("X-Frame-Options"), "DENY")
+                    self.assertIn("frame-ancestors 'none'", r.headers.get("Content-Security-Policy", ""))
+                    cat = json.loads(r.read().decode("utf-8"))
+                    self.assertIn("neon", cat["brain_profiles"])
+                    self.assertIn("sonnet_med", cat["brain_profiles"])
         finally:
             srv.shutdown()
             srv.server_close()
