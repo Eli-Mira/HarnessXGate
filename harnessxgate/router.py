@@ -164,7 +164,25 @@ def _preview(text: str, limit: int = 100) -> str:
 # Task Ladders, Classifier & Dual-Brain Profiles
 # ---------------------------------------------------------------------------
 
-OPENCODE_TASK_LADDERS: dict[str, list[str]] = {
+OPENCODE_STRONG_MODELS: list[str] = [
+    "opencode/big-pickle",
+    "opencode/deepseek-v4.1-flash-free",
+    "opencode/nemotron-3.5-super-vl-free",
+]
+OPENCODE_FREE_MODELS: list[str] = [
+    "opencode/deepseek-v4.1-flash-free",
+    "opencode/flint-v1.1-free",
+    "opencode/hy4-flash-free",
+    "opencode/iceman-free",
+    "opencode/mimo-v2.6-flash-free",
+    "opencode/muse-ember-1.1-free",
+    "opencode/nemotron-3.5-lightning-free",
+    "opencode/nemotron-3.5-super-vl-free",
+    "opencode/subq-savant-1.4-free",
+    "opencode/tidepool-alpha-free",
+]
+
+OPENCODE_TASK_CURATED_LADDERS: dict[str, list[str]] = {
     "quick": [
         "opencode/hy4-flash-free",
         "opencode/nemotron-3.5-lightning-free",
@@ -198,6 +216,20 @@ OPENCODE_TASK_LADDERS: dict[str, list[str]] = {
     ],
 }
 
+
+def _opencode_ladder(task: str) -> list[str]:
+    """Curated order first, then strong models, then every free model — no free model is ever dropped."""
+    ladder = list(OPENCODE_TASK_CURATED_LADDERS.get(task, OPENCODE_TASK_CURATED_LADDERS["code"]))
+    seen = set(ladder)
+    for m in OPENCODE_STRONG_MODELS + OPENCODE_FREE_MODELS:
+        if m not in seen:
+            ladder.append(m)
+            seen.add(m)
+    return ladder
+
+
+OPENCODE_TASK_LADDERS = {task: _opencode_ladder(task) for task in OPENCODE_TASK_CURATED_LADDERS}
+
 COPILOT_MODEL_FALLBACKS: list[str | None] = [None, "mai-code-2-flash", "gpt-6-luna"]
 
 DEEPAI_TASK_LADDERS: dict[str, list[str]] = {
@@ -206,6 +238,10 @@ DEEPAI_TASK_LADDERS: dict[str, list[str]] = {
     "deep": ["deepseek-v4.1-flash", "glm-5.3-flash", "claude-haiku-5-5", "mimo-2.6-pro", "inkling-2-mini", "glyph-cluster"],
     "review": ["deepseek-v4.1-flash", "claude-haiku-5-5", "gpt-6-luna", "mimo-2.6-pro", "glm-5.3-flash"],
 }
+
+FREELLMAPI_ATTEMPT_TIMEOUT_S = 45.0
+FREELLMAPI_FAILURE_COOLDOWN_S = 60.0
+FREELLMAPI_RATE_LIMIT_COOLDOWN_S = 120.0
 
 FREELLMAPI_TASK_LADDERS: dict[str, list[str]] = {
     "quick": [
@@ -577,11 +613,16 @@ def _resolve_deepai_cli() -> str | None:
     return None
 
 
-def start_deepai_server(port: int = 6299) -> dict[str, Any]:
+def start_deepai_server(port: int | None = None) -> dict[str, Any]:
     """Launch the headless DeepAI Code server if installed and not already reachable."""
     cli = _resolve_deepai_cli()
     if not cli:
         return {"ok": False, "error": "DeepAI Code CLI (`~/.deepai-code/bin/deepai.cmd`) not found"}
+    if port is None:
+        try:
+            port = int(_probe_deepai_configs()[0]["base_url"].rsplit(":", 1)[-1])
+        except Exception:
+            port = 6299
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
         subprocess.Popen(
@@ -1427,7 +1468,11 @@ def ask_deepai_http(prompt: str, model: str | None, timeout: float = 90.0) -> di
         headers=headers,
         method="POST",
     )
-    resp = _http_opener().open(req, timeout=timeout)
+    try:
+        resp = _http_opener().open(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"DeepAI Code HTTP {exc.code}: {body[:400]}") from exc
     deadline = time.time() + timeout
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
@@ -1651,7 +1696,12 @@ def dispatch_ask(
                 elif eng == "copilot":
                     res = ask_copilot(prompt, use_model, workdir, agentic=agentic, timeout=timeout)
                 elif eng == "freellmapi":
-                    res = ask_freellmapi(prompt, use_model, timeout=timeout, task=resolved_task)
+                    res = ask_freellmapi(
+                        prompt,
+                        use_model,
+                        timeout=min(timeout, FREELLMAPI_ATTEMPT_TIMEOUT_S),
+                        task=resolved_task,
+                    )
                 elif eng == "deepai":
                     res = (
                         ask_deepai_agentic(prompt, use_model, workdir, timeout=timeout)
@@ -1691,9 +1741,20 @@ def dispatch_ask(
                 err_str = str(exc)
                 attempts.append({"engine": eng, "model": model_label, "error": err_str})
                 _emit_event(f"[{run_id}] FAILOVER engine={eng} model={model_label} err={err_str[:120]}")
-                if _is_rate_limit_error(err_str) and use_model:
+                if use_model:
                     try:
-                        get_store().set_model_cooldown(eng, str(use_model), 120.0, err_str)
+                        if eng == "freellmapi":
+                            secs = (
+                                FREELLMAPI_RATE_LIMIT_COOLDOWN_S
+                                if _is_rate_limit_error(err_str)
+                                else FREELLMAPI_FAILURE_COOLDOWN_S
+                            )
+                        elif _is_rate_limit_error(err_str):
+                            secs = 120.0
+                        else:
+                            secs = None
+                        if secs is not None:
+                            get_store().set_model_cooldown(eng, str(use_model), secs, err_str)
                     except Exception:
                         pass
                 if any(
@@ -1720,7 +1781,7 @@ def dispatch_ask(
         },
     )
     _emit_event(f"[{run_id}] ERROR engine={engine} elapsed={elapsed}s")
-    return {"ok": False, "run_id": run_id, "elapsed_s": elapsed, "engine": engine, "routed_task": resolved_task, "attempts": attempts}
+    return {"ok": False, "run_id": run_id, "elapsed_s": elapsed, "engine": engine, "routed_task": resolved_task, "attempts": attempts, "error": attempts[-1]["error"][:400] if attempts else "All engines failed"}
 
 
 def dispatch_brain(
