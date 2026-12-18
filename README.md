@@ -63,6 +63,14 @@ hxg
 
 ## Connect to AI Coding Tools (MCP)
 
+### OpenCode
+Add this line to `~/.config/opencode/opencode.json`:
+```json
+{"mcp":{"servers":{"harnessxgate":{"type":"local","command":["hxg","mcp"]}}}}
+```
+
+Full setup for every client lives in [docs/MCP.md](docs/MCP.md).
+
 ### Antigravity (`agy`)
 ```bash
 agy mcp add harnessxgate hxg mcp
