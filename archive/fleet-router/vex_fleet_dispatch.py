@@ -1141,11 +1141,44 @@ def _write_state_file(active: dict[str, Any], recent: list[Any]) -> None:
     tmp.replace(STATE_PATH)
 
 
+def _reap_stale_runs(
+    active: dict[str, Any], recent: list[Any], now: float, ttl: float
+) -> list[str]:
+    """Drop stale runs into recent. Pure mutation; caller decides whether to persist."""
+    reaped: list[str] = []
+    for rid in list(active):
+        item = active[rid] if isinstance(active[rid], dict) else {}
+        started = _safe_ts(item.get("started_ts"), now)
+        if now - started > ttl:
+            recent.insert(
+                0,
+                {
+                    "run_id": rid,
+                    "ok": False,
+                    "engine": item.get("engine", "unknown"),
+                    "model": item.get("model", "unknown"),
+                    "task": item.get("task", "auto"),
+                    "route": item.get("model", "unknown"),
+                    "elapsed_s": round(now - started, 2),
+                    "prompt_preview": item.get("prompt_preview", ""),
+                    "reply_preview": "[reaped: stale run exceeded TTL]",
+                },
+            )
+            del active[rid]
+            reaped.append(rid)
+    return reaped
+
+
 def _update_run_state(run_id: str, entry: dict[str, Any] | None, *, finish: dict[str, Any] | None = None) -> None:
     with _state_file_lock():
         state = _read_state_file()
-        active = state.get("active") if isinstance(state.get("active"), dict) else {}
-        recent = state.get("recent") if isinstance(state.get("recent"), list) else []
+        active = state.get("active")
+        recent = state.get("recent")
+        if not isinstance(active, dict):
+            active = {}
+        if not isinstance(recent, list):
+            recent = []
+        _reap_stale_runs(active, recent, time.time(), _stale_ttl_s())
         if entry is not None:
             active[run_id] = entry
         if finish is not None:
@@ -1160,22 +1193,13 @@ def get_fleet_status(events_limit: int = 15) -> dict[str, Any]:
     ttl = _stale_ttl_s()
     with _state_file_lock():
         state = _read_state_file()
-        active_dict = state.get("active") if isinstance(state.get("active"), dict) else {}
-        recent = state.get("recent") if isinstance(state.get("recent"), list) else []
-        reaped = []
-        for rid in list(active_dict):
-            item = active_dict[rid] if isinstance(active_dict[rid], dict) else {}
-            started = _safe_ts(item.get("started_ts"), now)
-            if now - started > ttl:
-                recent.insert(0, {"run_id": rid, "ok": False, "engine": item.get("engine", "unknown"),
-                                  "model": item.get("model", "unknown"), "task": item.get("task", "auto"),
-                                  "route": item.get("model", "unknown"), "elapsed_s": round(now - started, 2),
-                                  "prompt_preview": item.get("prompt_preview", ""),
-                                  "reply_preview": "[reaped: stale run exceeded TTL]"})
-                del active_dict[rid]
-                reaped.append(rid)
-        if reaped:
-            _write_state_file(active_dict, recent[:20])
+        active_dict = state.get("active")
+        recent = state.get("recent")
+        if not isinstance(active_dict, dict):
+            active_dict = {}
+        if not isinstance(recent, list):
+            recent = []
+        reaped = _reap_stale_runs(active_dict, recent, now, ttl)
         events: list[str] = []
         if EVENTS_LOG_PATH.exists():
             events = EVENTS_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-events_limit:]
@@ -1191,6 +1215,7 @@ def get_fleet_status(events_limit: int = 15) -> dict[str, Any]:
     return {
         "ok": True,
         "active_count": len(active_list),
+        "stale_count": len(reaped),
         "by_engine": by_engine,
         "active_runs": active_list,
         "recent_runs": recent[:10],

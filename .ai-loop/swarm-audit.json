@@ -1,0 +1,236 @@
+{
+  "repo": "HarnessXGate",
+  "audited_at": "2026-12-14T02:11:07.634259+00:00",
+  "roles": {
+    "refactor_ponytail": {
+      "role": "refactor_ponytail",
+      "score_1_to_10": 8,
+      "findings": [
+        {
+          "severity": "HIGH",
+          "file": "harnessxgate/router.py:1889",
+          "issue": "File exceeds reasonable size for a single module (1889 lines), likely contains multiple responsibilities violating SRP.",
+          "minimal_fix": "Split into focused modules: engine_drivers/, rate_limit_cooldown.py, task_classifier.py, model_catalog.py."
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/context_seeder.py:727",
+          "issue": "Module is too large (727 lines) and handles multiple external chat sources, increasing maintenance cost and coupling.",
+          "minimal_fix": "Break into seeder strategies per source: antigravity_seeder.py, hermes_seeder.py, etc., composed by main seeder."
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/dashboard.py:1046",
+          "issue": "Dashboard logic mixed with HTTP server concerns; file is oversized (~1046 lines).",
+          "minimal_fix": "Extract UI/data logic to dashboard_logic.py and leave HTTP concerns in dashboard_server.py."
+        },
+        {
+          "severity": "LOW",
+          "file": "archive/fleet-router/",
+          "issue": "Entire archived directory with unused scripts still tracked. Contains redundant fleet logic superseded by v2.",
+          "minimal_fix": "Remove archived folder from repo entirely unless actively migrating legacy users (not indicated)."
+        }
+      ],
+      "quick_wins": [
+        "Break router.py into smaller cohesive modules based on engine abstraction boundaries.",
+        "Split context_seeder.py into strategy plugins per chat system.",
+        "Move dashboard rendering/data logic out of HTTP handler.",
+        "Delete archive/fleet-router/ directory to reduce clutter and misdirection."
+      ],
+      "model": "qwen3-coder-480b-a35b-instruct:turbo",
+      "elapsed_s": 37.22
+    },
+    "humanizer": {
+      "role": "humanizer",
+      "score_1_to_10": 8,
+      "findings": [
+        {
+          "severity": "MEDIUM",
+          "file": "README.md:3",
+          "issue": "Robotic phrasing and buzzword hype: 'Free AI multi-engine router, live web dashboard, and MCP server \u2014 zero dependencies, one command to install.'",
+          "minimal_fix": "Simplify the phrase to focus on the key benefits, e.g., 'Easy-to-use AI router and dashboard with a simple installation process.'"
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/router.py:2",
+          "issue": "Robotic phrasing and buzzword hype: 'HarnessXGate v2 Unified Core Router \u2014 zero-dependency multi-engine AI dispatcher.'",
+          "minimal_fix": "Rewrite as 'HarnessXGate Core Router: A multi-engine AI dispatcher with minimal dependencies.'"
+        },
+        {
+          "severity": "LOW",
+          "file": "README.md:5",
+          "issue": "Mention of AI/models without clear explanation: 'combine free AI engines (**OpenCode**, **GitHub Copilot CLI**, **FreeLLMAPI / OpenAI-compatible APIs**, and **Ollama**)'",
+          "minimal_fix": "Add a brief description or link to explain each AI engine's purpose and functionality."
+        }
+      ],
+      "quick_wins": [
+        "Review README.md for clarity and concision",
+        "Simplify robotic phrasing in docstrings and comments",
+        "Add explanations for technical terms and AI/model mentions"
+      ],
+      "model": "meta-llama-3-3-70b-instruct:turbo",
+      "elapsed_s": 40.72
+    },
+    "ux_craft": {
+      "role": "ux_craft",
+      "score_1_to_10": 6,
+      "findings": [
+        {
+          "severity": "CRITICAL",
+          "file": "harnessxgate/cli.py:44",
+          "issue": "Hardcoded window size '--window-size=1280,860' ignores user's screen DPI or resolution. On small screens (e.g., Surface Pro in tablet mode), this creates overflow where window controls are inaccessible.",
+          "minimal_fix": "Determine resolution dynamically via `ctypes` (Windows) or `xrandr` (Linux) or default to a safer size like '1024,768' with `--start-maximized` fallback."
+        },
+        {
+          "severity": "HIGH",
+          "file": "README.md:40-41",
+          "issue": "Instructions\u7f3a\u4e4f\u6e05\u6670\u7684\u7ed3\u6784\u3002'How to Use'\u90e8\u5206\u6df7\u5408\u4e86'\u68c0\u67e5\u5f15\u64ce'(\u4f9d\u8d56\u9879)\u548c'\u8bbe\u7f6e'\u6b65\u9aa4\uff0c\u5bfc\u81f4\u8ba4\u77e5\u8d1f\u8377\u8fc7\u5927\u3002\u6ca1\u6709\u660e\u786e\u8bf4\u660e\u5982\u679c\u5f15\u64ce\u672a\u5c31\u7eea\u4f1a\u53d1\u751f\u4ec0\u4e48\u3002",
+          "minimal_fix": "\u5c06\u5185\u5bb9\u5206\u4e3a 'Prerequisites'\uff08\u524d\u7f6e\u6761\u4ef6\uff0c\u68c0\u67e5\u5f15\u64ce\uff09\u548c 'Running'\uff08\u8fd0\u884c\uff0c\u8f93\u5165 hxg\uff09\u3002\u4f7f\u7528\u590d\u9009\u6846\u5217\u8868\u6765\u5217\u51fa Setup \u7684\u6b65\u9aa4\u3002"
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/cli.py:44-48",
+          "issue": "Silencing all `stdout`/`stderr` (`DEVNULL`) hides critical startup errors. If a browser launch fails, the user gets zero feedback (UI just doesn't open).",
+          "minimal_fix": "Redirect stderr to a log file or a specific UI error handler pop-up instead of DEVNULL to aid debugging."
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/router.py",
+          "issue": "Lack of visual confirmation on rate-limit switching. The router toggles engines automatically, but without a CLI indicator or Dashboard toast, users assume the session is broken/stuck.",
+          "minimal_fix": "Emit a distinct color-coded prefix in CLI (e.g., [SWITCHED ENGINE: Copilot -> Ollama]) or inject a WebSocket event to the dashboard."
+        }
+      ],
+      "quick_wins": [
+        "Add `--help` shortcuts to the dashboard UI (hidden 'help' modal triggered by '?').",
+        "In README, move the 'Requirements' line (Python 3.10+) to the very top of the file to prevent compatibility errors.",
+        "Add a 'Safe Mode' launch flag in `desktop_app.py` to open in a standard tab instead of frameless window if initial launch fails."
+      ],
+      "model": "zai-glm-4-7:fp4",
+      "elapsed_s": 42.65
+    },
+    "security": {
+      "role": "security",
+      "score_1_to_10": 7,
+      "findings": [
+        {
+          "severity": "HIGH",
+          "file": "harnessxgate/dashboard.py:847",
+          "issue": "SSRF via /proxy endpoint - accepts arbitrary URL parameter and makes HTTP requests to internal services without validation",
+          "minimal_fix": "Validate URL against allowlist of external domains; block private IP ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16); enforce HTTPS for external calls"
+        },
+        {
+          "severity": "HIGH",
+          "file": "harnessxgate/dashboard.py:872",
+          "issue": "Path traversal in /static endpoint - uses os.path.join with user-controlled path parameter without normalization check",
+          "minimal_fix": "Resolve path with pathlib.Path.resolve() and verify it's within the static directory using Path.is_relative_to()"
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/cli.py:152",
+          "issue": "Command injection in _run_setup() - uses subprocess.run with shell=True and user-controlled input for API key configuration",
+          "minimal_fix": "Remove shell=True; use subprocess.run with list arguments; validate/sanitize API key input"
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/router.py:1423",
+          "issue": "Command injection in _run_opencode() - constructs command string with user-controlled model parameter passed to shell",
+          "minimal_fix": "Use subprocess.run with list arguments; validate model parameter against allowlist"
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/sandbox.py:189",
+          "issue": "Command injection in _run_container() - uses shell=True with user-controlled image parameter",
+          "minimal_fix": "Remove shell=True; pass arguments as list; validate image name format"
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/context_seeder.py:298",
+          "issue": "SQL injection in _query_hermes_db() - uses f-string to interpolate session_id directly into SQL query",
+          "minimal_fix": "Use parameterized queries with ? placeholders"
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/context_seeder.py:345",
+          "issue": "SQL injection in _query_copilot_db() - uses f-string to interpolate session_id directly into SQL query",
+          "minimal_fix": "Use parameterized queries with ? placeholders"
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/context_seeder.py:392",
+          "issue": "SQL injection in _query_deepai_db() - uses f-string to interpolate session_id directly into SQL query",
+          "minimal_fix": "Use parameterized queries with ? placeholders"
+        },
+        {
+          "severity": "LOW",
+          "file": "harnessxgate/dashboard.py:22",
+          "issue": "Weak session token generation - uses secrets.token_urlsafe(16) but token never expires and is stored globally",
+          "minimal_fix": "Add token expiration (e.g., 24h); implement proper session management with secure cookies"
+        },
+        {
+          "severity": "LOW",
+          "file": "harnessxgate/cli.py:43",
+          "issue": "Insecure browser launch - falls back to webbrowser.open() which can be hijacked via BROWSER env var",
+          "minimal_fix": "Validate browser executable path; avoid webbrowser module for security-sensitive contexts"
+        }
+      ],
+      "quick_wins": [
+        "Add input validation allowlists for all user-controlled parameters passed to subprocess",
+        "Implement parameterized queries for all SQLite operations",
+        "Add SSRF protection with private IP blocking in /proxy endpoint",
+        "Add path traversal protection in /static endpoint using Path.resolve() and is_relative_to()"
+      ],
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "elapsed_s": 47.3
+    },
+    "bugs_perf": {
+      "role": "bugs_perf",
+      "score_1_to_10": 8,
+      "findings": [
+        {
+          "severity": "HIGH",
+          "file": "harnessxgate/cli.py:41-52",
+          "issue": "Windows path handling bug: shutil.which() returns a string, but Windows executable extensions (.exe) are not reliably resolved. The code checks `pathlib.Path(cand).exists()` but doesn't verify it's actually executable. On Windows, `msedge.exe` might be returned by shutil.which() but the hardcoded path `C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe` could fail if Edge is installed elsewhere or user profile uses different architecture.",
+          "minimal_fix": "Add os.access(cand, os.X_OK) check before subprocess.Popen, and append '.exe' to cand if not already present on Windows"
+        },
+        {
+          "severity": "HIGH",
+          "file": "harnessxgate/cli.py:34-40",
+          "issue": "Browser executable search order prioritizes lowercase 'chrome' over 'MS Edge' on Windows. shutil.which('chrome') may find Chrome Canary or a different build, but the hardcoded Edge paths are checked AFTER. If a user has both Chrome and Edge, Chrome will be launched but the window-size parameter may not work correctly for Edge's app mode.",
+          "minimal_fix": "On Windows, prioritize 'msedge' before 'chrome' alternatives, or use webbrowser.get() for more reliable browser selection"
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/dashboard.py:26-45",
+          "issue": "Health check lock contention: _HEALTH_LOCK is acquired on every health check request but the lock scope includes cache lookup. Under high load, concurrent requests will serialize on this lock, creating a bottleneck. The lock is held while reading from multiple sources (fleet_health, model counts, etc.) which involves subprocess calls and network operations.",
+          "minimal_fix": "Reduce lock scope to only protect cache read/write, not the expensive computation. Use double-checked locking pattern"
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/context_seeder.py:52-56",
+          "issue": "Gemini antigravity path uses Unix-style home expansion (~) but doesn't handle Windows WSL paths correctly. The path `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` will fail on native Windows installations. Also, glob patterns with backslashes may not match correctly on mixed environments.",
+          "minimal_fix": "Use pathlib.Path.home() instead of ~ expansion, and use os.path.join or Path / operator for cross-platform path construction"
+        },
+        {
+          "severity": "HIGH",
+          "file": "harnessxgate/mcp_server.py:100-110",
+          "issue": "MCP tool fleet_health returns a dictionary but MCP protocol requires JSON-serializable responses. If fleet_health() returns nested objects with non-serializable types (like custom classes or datetime objects), json.dumps() in write_response() will raise TypeError. The code doesn't validate serializability before sending.",
+          "minimal_fix": "Add try/except around json.dumps() or ensure all returned objects use JSON-compatible types. Consider using default=str in json.dumps or a JSON encoder subclass"
+        },
+        {
+          "severity": "MEDIUM",
+          "file": "harnessxgate/sandbox.py:176-180",
+          "issue": "Container cleanup race condition: subprocess.run() with timeout is used to wait for container completion, but if the process raises TimeoutExpired or CalledProcessError, the container may persist. The code doesn't guarantee cleanup in exception paths, potentially leaking containers.",
+          "minimal_fix": "Add try/finally block to ensure podman kill/rm commands are always executed, even on exceptions"
+        }
+      ],
+      "quick_wins": [
+        "Fix Windows path handling in cli.py by adding os.access() checks for executability",
+        "Reduce lock contention in dashboard.py health check by minimizing critical section",
+        "Use pathlib.Path.home() instead of ~ expansion in context_seeder.py for Windows compatibility",
+        "Add JSON serialization validation in mcp_server.py before sending responses"
+      ],
+      "model": "poolside/laguna-xs-2.1",
+      "elapsed_s": 91.92
+    }
+  }
+}

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import pathlib
+import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from unittest import mock
@@ -71,6 +73,76 @@ class TestHarnessXGateV2(unittest.TestCase):
         models = router._models_for_engine("freellmapi", None, failover=True, task="quick")
         self.assertNotIn("auto:vex-turbo", models)
         self.assertIn("auto:smartnfast", models)
+
+    def test_status_read_does_not_write_legacy_state(self) -> None:
+        calls = []
+        with mock.patch.object(router, "_mirror_state_json", side_effect=lambda: calls.append(1)):
+            router.get_fleet_status(events_limit=5)
+        self.assertEqual(calls, [], "status reads must not write the legacy mirror")
+
+    def test_run_transition_mirrors_legacy_state(self) -> None:
+        router._update_run_state(
+            "mirror-check",
+            {"engine": "opencode", "model": "m", "task": "code", "started_ts": time.time(), "prompt_preview": "p"},
+        )
+        payload = json.loads(router.STATE_PATH.read_text(encoding="utf-8"))
+        self.assertIn("mirror-check", json.dumps(payload))
+
+    def test_status_read_does_not_reap_stale_runs(self) -> None:
+        store = router.get_store()
+        store.upsert_active_run(
+            "stale-read",
+            {
+                "engine": "opencode",
+                "model": "m",
+                "task": "code",
+                "started_ts": time.time() - 10000,
+                "prompt_preview": "p",
+            },
+        )
+        st = router.get_fleet_status(events_limit=5)
+        self.assertEqual(st["stale_count"], 1)
+        self.assertNotIn("stale-read", [r["run_id"] for r in st["active_runs"]])
+        con = sqlite3.connect(store.db_path)
+        try:
+            status = con.execute("SELECT status FROM runs WHERE run_id = 'stale-read'").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(status, "running")
+
+    def test_mcp_fleet_status_read_is_pure(self) -> None:
+        calls = []
+        with mock.patch.object(router, "_mirror_state_json", side_effect=lambda: calls.append(1)):
+            data = mcp_server.handle_tool_call("fleet_status", {"events_limit": 5})
+        self.assertEqual(calls, [], "MCP fleet_status must not write the legacy mirror")
+        self.assertTrue(data["ok"])
+
+    def test_mcp_tool_text_is_compact(self) -> None:
+        text = mcp_server._tool_text({"ok": True, "active_runs": [1]})
+        self.assertEqual(text, '{"ok":true,"active_runs":[1]}')
+
+    def test_update_run_state_reaps_stale_runs(self) -> None:
+        store = router.get_store()
+        store.upsert_active_run(
+            "stale-transition",
+            {
+                "engine": "opencode",
+                "model": "m",
+                "task": "code",
+                "started_ts": time.time() - 10000,
+                "prompt_preview": "p",
+            },
+        )
+        router._update_run_state(
+            "fresh-run",
+            {"engine": "opencode", "model": "m", "task": "code", "started_ts": time.time(), "prompt_preview": "p"},
+        )
+        con = sqlite3.connect(store.db_path)
+        try:
+            status = con.execute("SELECT status FROM runs WHERE run_id = 'stale-transition'").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(status, "done")
 
     # ------------------------------------------------------------------
     # 2. Pluggable ECC Pack & Dynamic Skill Router
@@ -219,6 +291,7 @@ class TestHarnessXGateV2(unittest.TestCase):
             return {"ok": True, "engine": "mock", "model": "mock-coder", "text": "done"}
 
         # Pre-seed Tier-1 cross-family approvals via mock headless review (Neon/gemini + Sonnet Med/claude)
+        import sys  # noqa: F401  (portable interpreter path below)
         with mock.patch.object(
             router,
             "dispatch_brain",
@@ -227,7 +300,7 @@ class TestHarnessXGateV2(unittest.TestCase):
             run_res = team.run_project(
                 pid,
                 max_workers=2,
-                test_command=["python", "-c", "import pathlib; exec(pathlib.Path('calc.py').read_text()) if pathlib.Path('calc.py').exists() else None"],
+                test_command=[sys.executable, "-c", "import pathlib; exec(pathlib.Path('calc.py').read_text()) if pathlib.Path('calc.py').exists() else None"],
                 headless_review=True,
                 worker_fn=fake_worker,
             )

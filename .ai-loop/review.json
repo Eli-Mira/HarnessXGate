@@ -1,0 +1,8 @@
+{
+  "verdict": "PASS",
+  "iteration": 2,
+  "blocking_issues": [],
+  "non_blocking": [],
+  "ponytail_check": "PASS",
+  "reviewer_model": "zai-glm-4-7:fp4"
+}

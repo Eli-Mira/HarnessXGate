@@ -7,6 +7,7 @@ import json
 import pathlib
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -164,9 +165,15 @@ class TestHarnessXGate(unittest.TestCase):
 
     def test_stale_run_is_reaped(self) -> None:
         router._update_run_state("deadbeef", {"engine": "opencode", "model": "m", "task": "code", "started_ts": 0, "prompt_preview": "old"})
+        router._update_run_state("trigger", {"engine": "opencode", "model": "m", "task": "code", "started_ts": time.time(), "prompt_preview": "new"})
+        router._update_run_state(
+            "trigger",
+            None,
+            finish={"ok": True, "text": "done", "engine": "opencode", "model": "m"},
+        )
         st = router.get_fleet_status()
         self.assertEqual(st["active_count"], 0)
-        self.assertTrue(st["recent_runs"] and "reaped" in str(st["recent_runs"][0]["reply_preview"]))
+        self.assertTrue(any("reaped" in str(r.get("reply_preview", "")) for r in st["recent_runs"]))
 
     def test_prompt_preview_redacted_by_default(self) -> None:
         secretish = "my secret prompt " + "x" * 50

@@ -7,6 +7,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -34,11 +35,20 @@ class TestFleetRouter(unittest.TestCase):
         self.assertEqual(fleet._win_to_wsl_path("C:/Projects/x"), "/mnt/c/Projects/x")
         self.assertEqual(fleet._win_to_wsl_path(r"D:\Work\y"), "/mnt/d/Work/y")
 
-    def test_stale_run_reaped(self) -> None:
+    def test_stale_run_reaped_on_transition_not_on_read(self) -> None:
         fleet._update_run_state("ghost123", {"engine": "freellmapi", "model": "m", "started_ts": 0, "prompt_preview": "old"})
+        before = fleet.STATE_PATH.read_bytes()
         st = fleet.get_fleet_status()
         self.assertEqual(st["active_count"], 0)
-        self.assertTrue(st["recent_runs"] and "reaped" in str(st["recent_runs"][0].get("reply_preview", "")))
+        self.assertEqual(st["stale_count"], 1)
+        self.assertEqual(fleet.STATE_PATH.read_bytes(), before, "status read must not rewrite state")
+        fleet._update_run_state("live123", {"engine": "opencode", "model": "m", "started_ts": time.time()})
+        after = json.loads(fleet.STATE_PATH.read_text(encoding="utf-8"))
+        self.assertNotIn("ghost123", after["active"])
+        self.assertTrue(any(r["run_id"] == "ghost123" and "reaped" in str(r.get("reply_preview", "")) for r in after["recent"]))
+        st2 = fleet.get_fleet_status()
+        self.assertEqual(st2["active_count"], 1)
+        self.assertEqual(st2["stale_count"], 0)
 
     def test_corrupt_started_ts_does_not_crash(self) -> None:
         fleet._update_run_state("badts001", {"engine": "opencode", "model": "m", "started_ts": "not-a-number"})

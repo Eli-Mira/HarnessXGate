@@ -182,6 +182,23 @@ class FleetStore:
             finally:
                 con.close()
 
+    @contextlib.contextmanager
+    def _read_tx(self):
+        with _DB_LOCK:
+            con = self._connect()
+        try:
+            con.execute("BEGIN DEFERRED")
+            yield con
+            con.execute("COMMIT")
+        except Exception:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            con.close()
+
     # ------------------------------------------------------------------
     # Runs & Events
     # ------------------------------------------------------------------
@@ -297,12 +314,17 @@ class FleetStore:
             con.execute("DELETE FROM events")
 
     def get_status(self, *, events_limit: int = 30, recent_limit: int = 20, ttl_s: float = 900.0) -> dict[str, Any]:
-        self.reap_stale_runs(ttl_s)
         now = time.time()
-        with self._tx() as con:
+        cutoff = now - ttl_s
+        with self._read_tx() as con:
             active_rows = con.execute(
-                "SELECT * FROM runs WHERE status = 'running' ORDER BY started_ts DESC"
+                "SELECT * FROM runs WHERE status = 'running' AND COALESCE(started_ts, 0) >= ? ORDER BY started_ts DESC",
+                (cutoff,),
             ).fetchall()
+            stale_count = con.execute(
+                "SELECT COUNT(*) FROM runs WHERE status = 'running' AND COALESCE(started_ts, 0) < ?",
+                (cutoff,),
+            ).fetchone()[0]
             recent_rows = con.execute(
                 "SELECT * FROM runs WHERE status != 'running' ORDER BY COALESCE(finished_ts, started_ts) DESC LIMIT ?",
                 (recent_limit,),
@@ -332,6 +354,7 @@ class FleetStore:
         return {
             "ok": True,
             "active_count": len(active_runs),
+            "stale_count": stale_count,
             "by_engine": by_engine,
             "active_runs": active_runs,
             "recent_runs": recent_runs,

@@ -870,6 +870,7 @@ def _stale_ttl_s() -> float:
 
 def _update_run_state(run_id: str, entry: dict[str, Any] | None, *, finish: dict[str, Any] | None = None) -> None:
     store = get_store()
+    store.reap_stale_runs(_stale_ttl_s())
     if entry is not None:
         store.upsert_active_run(run_id, entry)
     if finish is not None:
@@ -878,13 +879,18 @@ def _update_run_state(run_id: str, entry: dict[str, Any] | None, *, finish: dict
 
 
 def get_fleet_status(events_limit: int = 30) -> dict[str, Any]:
+    """Return live status as a pure read.
+
+    The legacy fleet_state.json mirror is a transition snapshot written by
+    _update_run_state, not a read cache: polling it (the dashboard does every
+    few seconds) must not mutate run state or take a write lock.
+    """
     st = get_store().get_status(events_limit=events_limit, recent_limit=20, ttl_s=_stale_ttl_s())
     if not st["recent_events"] and EVENTS_LOG_PATH.exists():
         try:
             st["recent_events"] = EVENTS_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-events_limit:]
         except OSError:
             pass
-    _mirror_state_json()
     return st
 
 

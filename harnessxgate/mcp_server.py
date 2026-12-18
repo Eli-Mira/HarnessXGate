@@ -186,6 +186,10 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _tool_text(data: dict[str, Any]) -> str:
+    return json.dumps(data, ensure_ascii=False, default=str, separators=(",", ":"))
+
+
 def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "fleet_health":
         return router.check_all_health()
@@ -369,7 +373,7 @@ def serve_stdio() -> int:
                     "jsonrpc": "2.0",
                     "id": msg_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(data, indent=2, ensure_ascii=False, default=str)}],
+                        "content": [{"type": "text", "text": _tool_text(data)}],
                         "isError": data.get("ok") is False,
                     },
                 })
