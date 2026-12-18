@@ -45,6 +45,7 @@ import urllib.request
 import uuid
 from typing import Any
 
+from harnessxgate.routing_profiles import describe_profiles, routes_for_engine
 from harnessxgate.store import FleetStore
 
 # ---------------------------------------------------------------------------
@@ -243,6 +244,24 @@ FREELLMAPI_ATTEMPT_TIMEOUT_S = 45.0
 FREELLMAPI_FAILURE_COOLDOWN_S = 60.0
 FREELLMAPI_RATE_LIMIT_COOLDOWN_S = 120.0
 
+# Fast automatic fallback: after the first attempt, each failover candidate gets a
+# short per-attempt timeout (a dead or throttled model must not stall the cascade)
+# and the whole dispatch can be bounded by an attempt cap. Both are env-configurable.
+# The cap defaults to 0 (disabled) so the full existing ladder stays reachable;
+# set HARNESSXGATE_FAST_MAX_ATTEMPTS=12 to bound a dispatch.
+def _env_number(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+FAST_FALLBACK_ATTEMPT_TIMEOUT_S = _env_number("HARNESSXGATE_FAST_ATTEMPT_TIMEOUT_S", 45.0)
+FAST_FALLBACK_MAX_ATTEMPTS = int(_env_number("HARNESSXGATE_FAST_MAX_ATTEMPTS", 0))
+
 FREELLMAPI_TASK_LADDERS: dict[str, list[str]] = {
     "quick": [
         "auto:vex-turbo",
@@ -359,6 +378,11 @@ def get_brain_profiles() -> dict[str, dict[str, Any]]:
             else:
                 profiles[key]["model"] = raw
     return profiles
+
+
+def get_task_routing_profiles() -> dict[str, Any]:
+    """Return the data-driven, free-only task routing profiles (preferred + built-in free tail)."""
+    return describe_profiles()
 
 
 # ---------------------------------------------------------------------------
@@ -1230,6 +1254,7 @@ def refresh_model_catalog(health: dict[str, Any] | None = None) -> dict[str, Any
         "discovered_counts": summary,
         "catalog": store.list_catalog(),
         "brain_profiles": get_brain_profiles(),
+        "task_profiles": get_task_routing_profiles(),
     }
 
 
@@ -1595,6 +1620,12 @@ def _models_for_engine(
     else:
         return [requested_model]
 
+    # Data-driven, free-only task profile: this engine's preferred models go first,
+    # then the existing ladder so no previously available route is ever dropped.
+    preferred = routes_for_engine(task, eng)
+    if preferred:
+        ladder = preferred + [m for m in ladder if m not in preferred]
+
     # Merge dynamically discovered live catalog models so newly added models are automatically usable.
     try:
         live_rows = get_store().list_catalog(engine=eng, live_only=True)
@@ -1667,19 +1698,34 @@ def dispatch_ask(
         + f" engine={engine} agentic={agentic} no_freellmapi={no_freellmapi} :: {preview}"
     )
     deadline_hit = False
+    attempt_cap_hit = False
+    attempt_count = 0
     for idx, eng in enumerate(order):
-        if deadline_hit:
+        if deadline_hit or attempt_cap_hit:
             break
         req_model = model if idx == 0 else None
         candidates = _models_for_engine(eng, req_model, failover, task=resolved_task)
         if no_freellmapi:
             candidates = [m for m in candidates if not (isinstance(m, str) and m.startswith("freellmapi/"))]
         for use_model in candidates:
+            if FAST_FALLBACK_MAX_ATTEMPTS > 0 and attempt_count >= FAST_FALLBACK_MAX_ATTEMPTS:
+                attempt_cap_hit = True
+                _emit_event(f"[{run_id}] ATTEMPT_CAP max={FAST_FALLBACK_MAX_ATTEMPTS}")
+                break
             if time.time() - started_ts > budget_s:
                 attempts.append({"engine": eng, "model": str(use_model or "default"), "error": f"overall deadline exceeded ({budget_s:.0f}s budget)"})
                 _emit_event(f"[{run_id}] DEADLINE budget={budget_s:.0f}s")
                 deadline_hit = True
                 break
+            # First attempt keeps the caller's full timeout; every failover candidate
+            # gets the short fast-fallback timeout so a dead model cannot stall us.
+            fast_timeout = FAST_FALLBACK_ATTEMPT_TIMEOUT_S
+            attempt_timeout = (
+                timeout
+                if (attempt_count == 0 or agentic or fast_timeout <= 0)
+                else min(timeout, fast_timeout)
+            )
+            attempt_count += 1
             model_label = str(use_model or "default")
             _update_run_state(
                 run_id,
@@ -1698,24 +1744,24 @@ def dispatch_ask(
             _emit_event(f"[{run_id}] TRY engine={eng} model={model_label}")
             try:
                 if eng == "opencode":
-                    res = ask_opencode(prompt, use_model, workdir, timeout=timeout, agentic=agentic)
+                    res = ask_opencode(prompt, use_model, workdir, timeout=attempt_timeout, agentic=agentic)
                 elif eng == "copilot":
-                    res = ask_copilot(prompt, use_model, workdir, agentic=agentic, timeout=timeout)
+                    res = ask_copilot(prompt, use_model, workdir, agentic=agentic, timeout=attempt_timeout)
                 elif eng == "freellmapi":
                     res = ask_freellmapi(
                         prompt,
                         use_model,
-                        timeout=min(timeout, FREELLMAPI_ATTEMPT_TIMEOUT_S),
+                        timeout=min(attempt_timeout, FREELLMAPI_ATTEMPT_TIMEOUT_S),
                         task=resolved_task,
                     )
                 elif eng == "deepai":
                     res = (
-                        ask_deepai_agentic(prompt, use_model, workdir, timeout=timeout)
+                        ask_deepai_agentic(prompt, use_model, workdir, timeout=attempt_timeout)
                         if agentic
-                        else ask_deepai_http(prompt, use_model, timeout=timeout)
+                        else ask_deepai_http(prompt, use_model, timeout=attempt_timeout)
                     )
                 elif eng == "ollama":
-                    res = ask_ollama(prompt, use_model, timeout=timeout)
+                    res = ask_ollama(prompt, use_model, timeout=attempt_timeout)
                 else:
                     raise ValueError(f"Unsupported engine: {eng}")
                 elapsed = round(time.time() - started_ts, 2)
@@ -1763,9 +1809,12 @@ def dispatch_ask(
                             get_store().set_model_cooldown(eng, str(use_model), secs, err_str)
                     except Exception:
                         pass
+                # Engine-level failures (binary/key/endpoint gone) stop this engine's
+                # candidate loop; timeouts, deadlines and rate limits fall through to
+                # the next candidate immediately (fast fallback, cooldown already set).
                 if any(
                     tok in err_str.lower()
-                    for tok in ("unreachable", "missing apikey", "not found", "connection refused", "winerror 10061", "timed out", "timeoutexpired", "deadline")
+                    for tok in ("unreachable", "missing apikey", "not found", "connection refused", "winerror 10061")
                 ):
                     break
 

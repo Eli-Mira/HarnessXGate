@@ -121,7 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     ask_p = sub.add_parser("ask", help="Send a prompt with automatic task classification & failover")
     ask_p.add_argument("prompt", nargs="+", help="Your question or task")
     ask_p.add_argument("--engine", choices=["auto", "opencode", "copilot", "freellmapi", "deepai", "ollama"], default="auto")
-    ask_p.add_argument("--task", choices=["auto", "quick", "code", "deep", "review"], default="auto")
+    ask_p.add_argument("--task", choices=["auto", "quick", "code", "deep", "review", "security", "coding", "code-review", "ui-ux", "testing", "refactor", "docs", "research", "uncensored-creative"], default="auto")
     ask_p.add_argument("--model", default=None)
     ask_p.add_argument("--workdir", default=".")
     ask_p.add_argument("--agentic", action="store_true")
@@ -201,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
             "ok": True,
             "catalog": router.get_store().list_catalog(engine=args.engine),
             "brain_profiles": router.get_brain_profiles(),
+            "task_profiles": router.get_task_routing_profiles(),
         }
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0

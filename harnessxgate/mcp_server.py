@@ -48,7 +48,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "task": {
                     "type": "string",
-                    "enum": ["auto", "quick", "code", "deep", "review"],
+                    "enum": ["auto", "quick", "code", "deep", "review", "security", "coding", "code-review", "ui-ux", "testing", "refactor", "docs", "research", "uncensored-creative"],
                     "default": "auto",
                 },
                 "model": {"type": "string", "description": "Optional explicit model or route ID."},
@@ -226,6 +226,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "ok": True,
             "catalog": router.get_store().list_catalog(engine=args.get("engine")),
             "brain_profiles": router.get_brain_profiles(),
+            "task_profiles": router.get_task_routing_profiles(),
         }
     if name == "fleet_context_seed":
         if str(args.get("action", "seed")) == "list":
