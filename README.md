@@ -58,6 +58,11 @@ hxg
 | `hxg watch` | Opens a live auto-refreshing terminal monitor |
 | `hxg setup` | 30-second guided setup wizard for API URLs & keys |
 | `hxg mcp` | Runs the stdio MCP server (`fleet_health`, `fleet_status`, `fleet_ask`, `fleet_sessions`) |
+| `hxg bridge doctor` | Diagnoses WSL <-> Windows interop, path translation, binaries, ports and quoting hazards |
+| `hxg bridge path <path>` | Converts a path between Windows and Linux forms (`--to windows\|linux`) |
+| `hxg bridge exec --side windows\|linux -- <cmd>` | Runs one command on the chosen side (argv only, no shell) |
+
+See [docs/WSL_BRIDGE.md](docs/WSL_BRIDGE.md) for the bridge rules and trust boundary.
 
 ---
 
