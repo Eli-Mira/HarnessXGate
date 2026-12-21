@@ -6,12 +6,15 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
 import threading
 import webbrowser
+from dataclasses import asdict, replace
 
 from harnessxgate import (
     __version__,
@@ -24,6 +27,7 @@ from harnessxgate import (
     skills,
     team,
     watch,
+    wsl_bridge,
 )
 
 
@@ -92,6 +96,117 @@ def _positive_float(value: str) -> float:
     if out <= 0:
         raise argparse.ArgumentTypeError("must be > 0")
     return out
+
+
+def _router_binary_pick(name: str) -> str | None:
+    """What the router would use for a binary on this host (bridge doctor only)."""
+    try:
+        if name == "opencode":
+            rt = router._resolve_opencode_runtime()
+            return f"{rt.get('mode')}: {rt.get('bin') or 'none'}"
+        found = shutil.which(name)
+        return f"native: {found}" if found else "native: not found"
+    except (OSError, RuntimeError, ValueError) as exc:
+        return f"error: {exc}"
+
+
+def _bridge_ports() -> list[tuple[str, str, int]]:
+    """Configured service ports the bridge doctor probes."""
+    cfg = router.load_user_config()
+    entries = [
+        ("dashboard", "http://127.0.0.1:7878"),
+        ("opencode", os.environ.get("OPENCODE_URL") or cfg.get("opencode_url") or "http://127.0.0.1:49374"),
+        ("freellmapi", os.environ.get("FREELLMAPI_URL") or cfg.get("freellmapi_url") or "http://127.0.0.1:31415"),
+        ("ollama", os.environ.get("OLLAMA_HOST") or cfg.get("ollama_url") or "http://127.0.0.1:11434"),
+    ]
+    ports: list[tuple[str, str, int]] = []
+    for label, value in entries:
+        parsed = wsl_bridge.parse_host_port(value)
+        if parsed:
+            ports.append((label, parsed[0], parsed[1]))
+    return ports
+
+
+def _parse_ports(values: list[str]) -> list[tuple[str, str, int]]:
+    ports: list[tuple[str, str, int]] = []
+    for value in values:
+        label, _, spec = value.rpartition("=")
+        parsed = wsl_bridge.parse_host_port(spec)
+        if not parsed:
+            raise wsl_bridge.BridgeError(f"invalid --port {value!r} (expected host:port or label=host:port)")
+        ports.append((label or parsed[0], parsed[0], parsed[1]))
+    return ports
+
+
+def _run_bridge(args: argparse.Namespace) -> int:
+    action = getattr(args, "bridge_action", None)
+    if not action:
+        print("usage: hxg bridge {doctor|path|exec} ...", file=sys.stderr)
+        return 2
+    env = wsl_bridge.detect_env()
+    try:
+        if action == "path":
+            print(wsl_bridge.convert_path(args.path, to=args.to, distro=args.distro or env.distro))
+            return 0
+
+        if action == "exec":
+            cmd = list(args.cmd)
+            if cmd and cmd[0] == "--":
+                cmd = cmd[1:]
+            if not cmd:
+                print("hxg bridge exec: missing command (hxg bridge exec --side linux -- cmd ...)", file=sys.stderr)
+                return 2
+            plan = wsl_bridge.build_exec_plan(
+                cmd, side=args.side, env=env, cwd=args.cwd, distro=args.distro or env.distro
+            )
+            hazard_side = wsl_bridge.WINDOWS if args.side == wsl_bridge.WINDOWS else wsl_bridge.LINUX
+            for hazard in wsl_bridge.detect_quoting_hazards(cmd, side=hazard_side):
+                print(f"[bridge] {hazard.level}: {hazard.message}", file=sys.stderr)
+            for note in plan.notes:
+                print(f"[bridge] {note}", file=sys.stderr)
+            try:
+                proc = wsl_bridge.run_exec_plan(plan, timeout=args.timeout)
+            except subprocess.TimeoutExpired:
+                print(f"hxg bridge exec: timed out after {args.timeout}s", file=sys.stderr)
+                return 124
+            except OSError as exc:
+                print(f"hxg bridge exec: {exc}", file=sys.stderr)
+                return 127
+            return wsl_bridge.exit_code(proc)
+
+        # action == "doctor"
+        distro = args.distro or env.distro
+        probed_linux, probed_windows = wsl_bridge.probe_homes(env, distro=distro)
+        env = replace(
+            env,
+            linux_home=env.linux_home or probed_linux,
+            windows_home=env.windows_home or probed_windows,
+        )
+        probes = wsl_bridge.live_probes(env, distro=distro, router_pick=_router_binary_pick)
+        ports = _parse_ports(args.port) if args.port else _bridge_ports()
+        binaries = tuple(args.binary) if args.binary else wsl_bridge.DEFAULT_BINARIES
+        samples: list[tuple[str, list[str]]] = []
+        for raw in args.cmd or []:
+            try:
+                samples.append((raw, shlex.split(raw)))
+            except ValueError as exc:
+                print(f"hxg bridge doctor: cannot split --cmd {raw!r}: {exc}", file=sys.stderr)
+                return 2
+        rows = wsl_bridge.run_doctor(
+            env,
+            probes,
+            binaries=binaries,
+            ports=tuple(ports),
+            command_samples=tuple(samples),
+        )
+        if args.as_json:
+            print(json.dumps([asdict(row) for row in rows], indent=2, ensure_ascii=False))
+        else:
+            print(wsl_bridge.render_doctor_table(rows))
+        return wsl_bridge.doctor_exit_code(rows)
+    except wsl_bridge.BridgeError as exc:
+        print(f"hxg bridge {action}: {exc}", file=sys.stderr)
+        return 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -168,6 +283,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mcp", help="Run stdio MCP server (for Antigravity, Claude, Cursor, Hermes)")
     sub.add_parser("setup", help="Interactive 30-second setup wizard")
+
+    bridge_p = sub.add_parser("bridge", help="WSL <-> Windows bridge: diagnose, translate paths, run one command per side")
+    bridge_sub = bridge_p.add_subparsers(dest="bridge_action")
+
+    doc_p = bridge_sub.add_parser("doctor", help="Diagnose interop, path translation, binaries, ports and quoting hazards")
+    doc_p.add_argument("--json", action="store_true", dest="as_json", help="Print rows as JSON")
+    doc_p.add_argument("--distro", default=None, help="WSL distro name (default: detected or configured)")
+    doc_p.add_argument("--binary", action="append", default=None, help="Binary to check (repeatable; default: opencode, python, node, adb)")
+    doc_p.add_argument("--port", action="append", default=None, help="host:port or label=host:port to probe (repeatable)")
+    doc_p.add_argument("--cmd", action="append", default=None, help="Command line to check for quoting/line-ending hazards (repeatable)")
+
+    path_p = bridge_sub.add_parser("path", help="Convert a path between Windows and Linux forms")
+    path_p.add_argument("path")
+    path_p.add_argument("--to", choices=["windows", "linux"], default=None, help="Target form (default: auto-detect)")
+    path_p.add_argument("--distro", default=None, help="WSL distro name for UNC paths")
+
+    exec_p = bridge_sub.add_parser("exec", help="Run one command on the Windows or Linux side")
+    exec_p.add_argument("--side", choices=["windows", "linux"], required=True)
+    exec_p.add_argument("--cwd", default=None, help="Working directory (translated for the chosen side)")
+    exec_p.add_argument("--distro", default=None, help="WSL distro name when crossing from Windows")
+    exec_p.add_argument("--timeout", type=_positive_float, default=None)
+    exec_p.add_argument("cmd", nargs=argparse.REMAINDER, help="Command and arguments (use -- before it)")
     return p
 
 
@@ -289,6 +426,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "mcp":
         return mcp_server.serve_stdio()
+
+    if cmd == "bridge":
+        return _run_bridge(args)
 
     if cmd == "setup":
         return _run_setup()

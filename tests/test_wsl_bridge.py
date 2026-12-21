@@ -7,13 +7,16 @@ Live-only checks are marked skipped when the host cannot satisfy them.
 from __future__ import annotations
 
 import contextlib
+import io
+import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from harnessxgate import wsl_bridge
+from harnessxgate import cli, wsl_bridge
 
 
 @contextlib.contextmanager
@@ -550,6 +553,272 @@ class TestLiveProbes(unittest.TestCase):
     def test_router_pick_is_passed_through(self) -> None:
         probes = wsl_bridge.live_probes(wsl_env(), router_pick=lambda name: f"pick:{name}")
         self.assertEqual(probes.router_pick("opencode"), "pick:opencode")
+
+    def test_probe_homes_reads_windows_home_in_wsl(self) -> None:
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout="C:\\Users\\Eli\n", stderr="")
+        with mock.patch.object(wsl_bridge.shutil, "which", return_value="/mnt/c/Windows/system32/cmd.exe"):
+            linux, windows = wsl_bridge.probe_homes(wsl_env(windows_home=None), runner=lambda *a, **k: completed)
+        self.assertEqual(linux, "/home/eli")
+        self.assertEqual(windows, r"C:\Users\Eli")
+
+    def test_probe_homes_reads_linux_home_on_windows(self) -> None:
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout="/home/eli\n", stderr="")
+        env = wsl_bridge.BridgeEnv(is_windows=True, system="Windows", windows_home=r"C:\Users\Eli")
+        with mock.patch.object(wsl_bridge.shutil, "which", return_value="C:\\Windows\\system32\\wsl.exe"):
+            linux, windows = wsl_bridge.probe_homes(env, distro="Debian", runner=lambda *a, **k: completed)
+        self.assertEqual(linux, "/home/eli")
+        self.assertEqual(windows, r"C:\Users\Eli")
+
+    def test_probe_homes_plain_linux_is_noop(self) -> None:
+        calls = []
+        env = wsl_bridge.BridgeEnv(system="Linux", linux_home="/home/u")
+        self.assertEqual(
+            wsl_bridge.probe_homes(env, runner=lambda *a, **k: calls.append(a)), ("/home/u", None)
+        )
+        self.assertEqual(calls, [])
+
+    def test_probe_homes_rejects_non_path_output(self) -> None:
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout="not a path\n", stderr="")
+        with mock.patch.object(wsl_bridge.shutil, "which", return_value="/mnt/c/Windows/system32/cmd.exe"):
+            _, windows = wsl_bridge.probe_homes(wsl_env(windows_home=None), runner=lambda *a, **k: completed)
+        self.assertIsNone(windows)
+
+
+class TestExecPlan(unittest.TestCase):
+    def test_same_side_linux_runs_argv_directly(self) -> None:
+        env = wsl_bridge.BridgeEnv(system="Linux")
+        plan = wsl_bridge.build_exec_plan(["echo", "hi"], side="linux", env=env, cwd="/tmp")
+        self.assertEqual(plan.argv, ["echo", "hi"])
+        self.assertEqual(plan.cwd, "/tmp")
+
+    def test_wsl_to_windows_keeps_argv_and_cwd(self) -> None:
+        plan = wsl_bridge.build_exec_plan(
+            ["cmd.exe", "/c", "echo", "hi"], side="windows", env=wsl_env(), cwd="/mnt/c/Users/Eli"
+        )
+        self.assertEqual(plan.argv, ["cmd.exe", "/c", "echo", "hi"])
+        self.assertEqual(plan.cwd, "/mnt/c/Users/Eli")
+        self.assertTrue(any("interop" in note for note in plan.notes))
+
+    def test_wsl_to_windows_notes_unc_cwd_for_cmd(self) -> None:
+        plan = wsl_bridge.build_exec_plan(["cmd.exe"], side="windows", env=wsl_env(), cwd="/home/eli")
+        self.assertTrue(any("UNC" in note for note in plan.notes))
+
+    def test_windows_to_linux_wraps_in_wsl_with_translated_cwd(self) -> None:
+        env = wsl_bridge.BridgeEnv(is_windows=True, system="Windows")
+        plan = wsl_bridge.build_exec_plan(
+            ["python", "-V"], side="linux", env=env, cwd=r"C:\Users\Eli\proj", distro="Debian"
+        )
+        self.assertEqual(
+            plan.argv,
+            ["wsl", "-d", "Debian", "--cd", "/mnt/c/Users/Eli/proj", "-e", "python", "-V"],
+        )
+        self.assertIsNone(plan.cwd)
+
+    def test_windows_to_linux_without_cwd(self) -> None:
+        env = wsl_bridge.BridgeEnv(is_windows=True, system="Windows")
+        plan = wsl_bridge.build_exec_plan(["python", "-V"], side="linux", env=env, distro="Debian")
+        self.assertEqual(plan.argv, ["wsl", "-d", "Debian", "-e", "python", "-V"])
+
+    def test_crossing_without_distro_raises(self) -> None:
+        env = wsl_bridge.BridgeEnv(is_windows=True, system="Windows")
+        with self.assertRaises(wsl_bridge.BridgeError):
+            wsl_bridge.build_exec_plan(["python"], side="linux", env=env)
+
+    def test_empty_command_raises(self) -> None:
+        with self.assertRaises(wsl_bridge.BridgeError):
+            wsl_bridge.build_exec_plan([], side="linux", env=wsl_bridge.BridgeEnv())
+
+    def test_non_string_argument_raises(self) -> None:
+        with self.assertRaises(wsl_bridge.BridgeError):
+            wsl_bridge.build_exec_plan(["echo", 1], side="linux", env=wsl_bridge.BridgeEnv())
+
+    def test_unknown_side_raises(self) -> None:
+        with self.assertRaises(wsl_bridge.BridgeError):
+            wsl_bridge.build_exec_plan(["echo"], side="mac", env=wsl_bridge.BridgeEnv())
+
+    def test_windows_to_windows_translates_linux_cwd(self) -> None:
+        env = wsl_bridge.BridgeEnv(is_windows=True, system="Windows")
+        plan = wsl_bridge.build_exec_plan(["cmd"], side="windows", env=env, cwd="/mnt/c/Work")
+        self.assertEqual(plan.cwd, "C:\\Work")
+
+    def test_windows_side_unreachable_from_plain_linux(self) -> None:
+        env = wsl_bridge.BridgeEnv(system="Linux")
+        with self.assertRaises(wsl_bridge.BridgeError):
+            wsl_bridge.build_exec_plan(["cmd.exe"], side="windows", env=env)
+
+    def test_run_exec_plan_uses_argv_list_and_propagates(self) -> None:
+        seen = {}
+
+        def fake_runner(argv, **kwargs):
+            seen["argv"] = argv
+            seen["kwargs"] = kwargs
+            return subprocess.CompletedProcess(args=argv, returncode=3)
+
+        plan = wsl_bridge.ExecPlan(side="linux", argv=["echo", "hi"], cwd="/tmp")
+        proc = wsl_bridge.run_exec_plan(plan, timeout=5, runner=fake_runner)
+        self.assertEqual(proc.returncode, 3)
+        self.assertEqual(seen["argv"], ["echo", "hi"])
+        self.assertEqual(seen["kwargs"]["cwd"], "/tmp")
+        self.assertEqual(seen["kwargs"]["timeout"], 5)
+        self.assertFalse(seen["kwargs"].get("shell", False))
+
+    def test_exit_code_maps_signals(self) -> None:
+        self.assertEqual(wsl_bridge.exit_code(subprocess.CompletedProcess(args=[], returncode=0)), 0)
+        self.assertEqual(wsl_bridge.exit_code(subprocess.CompletedProcess(args=[], returncode=7)), 7)
+        self.assertEqual(wsl_bridge.exit_code(subprocess.CompletedProcess(args=[], returncode=-15)), 143)
+
+
+class TestParseHostPort(unittest.TestCase):
+    def test_http_url_with_port(self) -> None:
+        self.assertEqual(wsl_bridge.parse_host_port("http://127.0.0.1:7878"), ("127.0.0.1", 7878))
+
+    def test_bare_host_port(self) -> None:
+        self.assertEqual(wsl_bridge.parse_host_port("127.0.0.1:11434"), ("127.0.0.1", 11434))
+
+    def test_scheme_default_ports(self) -> None:
+        self.assertEqual(wsl_bridge.parse_host_port("http://localhost"), ("localhost", 80))
+        self.assertEqual(wsl_bridge.parse_host_port("https://example.com"), ("example.com", 443))
+
+    def test_ipv6(self) -> None:
+        self.assertEqual(wsl_bridge.parse_host_port("http://[::1]:8080"), ("::1", 8080))
+
+    def test_invalid_returns_none(self) -> None:
+        for value in ("", "   ", "not a url", "http://"):
+            with self.subTest(value=value):
+                self.assertIsNone(wsl_bridge.parse_host_port(value))
+
+
+class TestCliBridge(unittest.TestCase):
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_path_windows_to_linux(self) -> None:
+        with mock.patch.object(wsl_bridge, "detect_env", return_value=wsl_bridge.BridgeEnv()):
+            rc, out, _ = self.run_cli(["bridge", "path", r"C:\Users\Eli"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "/mnt/c/Users/Eli")
+
+    def test_path_linux_to_windows(self) -> None:
+        with mock.patch.object(wsl_bridge, "detect_env", return_value=wsl_bridge.BridgeEnv()):
+            rc, out, _ = self.run_cli(["bridge", "path", "/mnt/c/Users/Eli"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), r"C:\Users\Eli")
+
+    def test_path_to_windows_with_distro(self) -> None:
+        with mock.patch.object(wsl_bridge, "detect_env", return_value=wsl_bridge.BridgeEnv()):
+            rc, out, _ = self.run_cli(["bridge", "path", "/home/eli", "--to", "windows", "--distro", "Debian"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), r"\\wsl.localhost\Debian\home\eli")
+
+    def test_path_to_windows_without_distro_errors(self) -> None:
+        with mock.patch.object(wsl_bridge, "detect_env", return_value=wsl_bridge.BridgeEnv()):
+            rc, _, err = self.run_cli(["bridge", "path", "/home/eli", "--to", "windows"])
+        self.assertEqual(rc, 2)
+        self.assertIn("distro", err)
+
+    def test_path_ambiguous_errors(self) -> None:
+        with mock.patch.object(wsl_bridge, "detect_env", return_value=wsl_bridge.BridgeEnv()):
+            rc, _, err = self.run_cli(["bridge", "path", "foo/bar"])
+        self.assertEqual(rc, 2)
+        self.assertIn("auto-detect", err)
+
+    def test_exec_same_side_invokes_plan(self) -> None:
+        with (
+            mock.patch.object(wsl_bridge, "detect_env", return_value=wsl_bridge.BridgeEnv()),
+            mock.patch.object(
+                wsl_bridge,
+                "run_exec_plan",
+                return_value=subprocess.CompletedProcess(args=[], returncode=0),
+            ) as run,
+        ):
+            rc, _, _ = self.run_cli(
+                ["bridge", "exec", "--side", "linux", "--", sys.executable, "-c", "print('OK')"]
+            )
+        self.assertEqual(rc, 0)
+        plan = run.call_args.args[0]
+        self.assertEqual(plan.argv, [sys.executable, "-c", "print('OK')"])
+
+    def test_exec_propagates_exit_code(self) -> None:
+        with mock.patch.object(wsl_bridge, "detect_env", return_value=wsl_bridge.BridgeEnv()):
+            rc, _, _ = self.run_cli(
+                ["bridge", "exec", "--side", "linux", "--", sys.executable, "-c", "raise SystemExit(7)"]
+            )
+        self.assertEqual(rc, 7)
+
+    def test_exec_windows_side_unreachable_errors(self) -> None:
+        with mock.patch.object(wsl_bridge, "detect_env", return_value=wsl_bridge.BridgeEnv()):
+            rc, _, err = self.run_cli(["bridge", "exec", "--side", "windows", "--", "cmd.exe"])
+        self.assertEqual(rc, 2)
+        self.assertIn("not reachable", err)
+
+    def test_exec_without_command_errors(self) -> None:
+        with mock.patch.object(wsl_bridge, "detect_env", return_value=wsl_bridge.BridgeEnv()):
+            rc, _, err = self.run_cli(["bridge", "exec", "--side", "linux"])
+        self.assertEqual(rc, 2)
+        self.assertIn("missing command", err)
+
+    def test_doctor_json_with_injected_probes(self) -> None:
+        env = wsl_env()
+        with (
+            mock.patch.object(wsl_bridge, "detect_env", return_value=env),
+            mock.patch.object(wsl_bridge, "live_probes", return_value=wsl_bridge.DoctorProbes()),
+            mock.patch.object(wsl_bridge, "probe_homes", return_value=(None, None)),
+            mock.patch.object(cli, "_bridge_ports", return_value=[]),
+            mock.patch.object(cli, "_router_binary_pick", return_value="test-pick"),
+        ):
+            rc, out, _ = self.run_cli(["bridge", "doctor", "--json"])
+        self.assertEqual(rc, 0)
+        rows = json.loads(out)
+        self.assertIsInstance(rows, list)
+        checks = {row["check"] for row in rows}
+        self.assertIn("platform", checks)
+        self.assertIn("path windows->linux", checks)
+
+    def test_doctor_table_output(self) -> None:
+        env = wsl_env()
+        with (
+            mock.patch.object(wsl_bridge, "detect_env", return_value=env),
+            mock.patch.object(wsl_bridge, "live_probes", return_value=wsl_bridge.DoctorProbes()),
+            mock.patch.object(wsl_bridge, "probe_homes", return_value=(None, None)),
+            mock.patch.object(cli, "_bridge_ports", return_value=[]),
+            mock.patch.object(cli, "_router_binary_pick", return_value="test-pick"),
+        ):
+            rc, out, _ = self.run_cli(["bridge", "doctor"])
+        self.assertEqual(rc, 0)
+        self.assertIn("CHECK", out)
+        self.assertIn("STATUS", out)
+        self.assertIn("PASS", out)
+
+    def test_doctor_invalid_port_errors(self) -> None:
+        with (
+            mock.patch.object(wsl_bridge, "detect_env", return_value=wsl_env()),
+            mock.patch.object(wsl_bridge, "live_probes", return_value=wsl_bridge.DoctorProbes()),
+            mock.patch.object(wsl_bridge, "probe_homes", return_value=(None, None)),
+            mock.patch.object(cli, "_router_binary_pick", return_value="test-pick"),
+        ):
+            rc, _, err = self.run_cli(["bridge", "doctor", "--port", "nonsense"])
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid --port", err)
+
+    def test_doctor_bad_cmd_quoting_errors(self) -> None:
+        with (
+            mock.patch.object(wsl_bridge, "detect_env", return_value=wsl_env()),
+            mock.patch.object(wsl_bridge, "live_probes", return_value=wsl_bridge.DoctorProbes()),
+            mock.patch.object(wsl_bridge, "probe_homes", return_value=(None, None)),
+            mock.patch.object(cli, "_bridge_ports", return_value=[]),
+            mock.patch.object(cli, "_router_binary_pick", return_value="test-pick"),
+        ):
+            rc, _, err = self.run_cli(["bridge", "doctor", "--cmd", "echo 'unbalanced"])
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot split --cmd", err)
+
+    def test_bridge_without_action_errors(self) -> None:
+        rc, _, err = self.run_cli(["bridge"])
+        self.assertEqual(rc, 2)
+        self.assertIn("usage", err)
 
 
 if __name__ == "__main__":

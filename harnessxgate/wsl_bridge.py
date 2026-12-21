@@ -25,6 +25,7 @@ import re
 import shutil
 import socket
 import subprocess
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -315,6 +316,10 @@ def detect_env(
     )
     distro = (environ.get("WSL_DISTRO_NAME") or "").strip() or None
     linux_home = None if is_windows else (home or str(pathlib.Path.home()))
+    if windows_home is None and is_windows:
+        candidate = str(pathlib.Path.home())
+        if _DRIVE_RE.match(candidate) or _is_unc(candidate):
+            windows_home = candidate
     return BridgeEnv(
         in_wsl=in_wsl,
         is_windows=is_windows,
@@ -793,3 +798,194 @@ def live_probes(
         port_open=port_open,
         router_pick=router_pick,
     )
+
+
+# ---------------------------------------------------------------------------
+# Exec planning: one argv, no shell, explicit side
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ExecPlan:
+    """A ready-to-run argv plus the working directory for the chosen side."""
+
+    side: str
+    argv: list[str]
+    cwd: str | None = None
+    notes: tuple[str, ...] = ()
+
+
+def build_exec_plan(
+    cmd: list[str],
+    *,
+    side: str,
+    env: BridgeEnv,
+    cwd: str | None = None,
+    distro: str | None = None,
+    wsl_exe: str = "wsl",
+) -> ExecPlan:
+    """Plan one command for ``side`` without ever invoking a shell.
+
+    Crossing into Linux from Windows wraps the argv in ``wsl.exe ... -e``;
+    crossing into Windows from WSL relies on WSL interop and passes the argv
+    unchanged. Arguments are never re-quoted or path-mangled: only the working
+    directory is translated. Use ``convert_path`` explicitly for path arguments.
+
+    Trust boundary: the caller supplies the executable and every argument, and
+    this function does not allowlist them. It only guarantees that no shell is
+    inserted and that argv elements stay separate arguments. Running an
+    untrusted command is exactly as powerful as running it without the bridge.
+    """
+    if side not in (WINDOWS, LINUX):
+        raise BridgeError(f"unknown side {side!r} (expected windows or linux)")
+    if not cmd:
+        raise BridgeError("empty command")
+    if any(not isinstance(part, str) for part in cmd):
+        raise BridgeError("command arguments must be strings")
+    argv_in = list(cmd)
+    target_distro = distro or env.distro
+
+    if side == LINUX:
+        if env.is_windows:
+            if not target_distro:
+                raise BridgeError("a WSL distro is required to run a Linux command from Windows (pass --distro)")
+            argv = [wsl_exe, "-d", target_distro]
+            if cwd:
+                argv += ["--cd", windows_to_linux(cwd, distro=target_distro)]
+            argv += ["-e", *argv_in]
+            return ExecPlan(
+                side=LINUX,
+                argv=argv,
+                cwd=None,
+                notes=("runs through wsl.exe with -e: no shell interpretation of the command",),
+            )
+        linux_cwd = cwd
+        if cwd and _DRIVE_RE.match(_unquote(cwd)):
+            linux_cwd = windows_to_linux(cwd, distro=target_distro)
+        return ExecPlan(side=LINUX, argv=argv_in, cwd=linux_cwd)
+
+    if env.is_windows:
+        win_cwd = cwd
+        if cwd and _unquote(cwd).startswith("/"):
+            win_cwd = linux_to_windows(cwd, distro=target_distro)
+        return ExecPlan(side=WINDOWS, argv=argv_in, cwd=win_cwd)
+
+    if not env.in_wsl:
+        raise BridgeError(
+            "the Windows side is not reachable from this host (no WSL interop; run on Windows or inside WSL)"
+        )
+    notes = ["runs through WSL interop as argv (no shell): Windows builtins and pipelines need an explicit shell"]
+    if cwd and not _unquote(cwd).startswith("/mnt/"):
+        notes.append(
+            "cwd is a Linux-only path: cmd.exe cannot use a UNC working directory, prefer a /mnt/<drive> path"
+        )
+    return ExecPlan(side=WINDOWS, argv=argv_in, cwd=cwd, notes=tuple(notes))
+
+
+def run_exec_plan(
+    plan: ExecPlan,
+    *,
+    timeout: float | None = None,
+    runner: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> subprocess.CompletedProcess:
+    """Run a plan with stdio inherited; returns the completed process."""
+    run = runner or subprocess.run
+    return run(plan.argv, cwd=plan.cwd, timeout=timeout, check=False)
+
+
+def exit_code(proc: subprocess.CompletedProcess) -> int:
+    """Shell-style exit code: signals on POSIX become 128 + signal number."""
+    rc = int(proc.returncode)
+    return rc if rc >= 0 else 128 - rc
+
+
+def parse_host_port(value: object, *, default_port: int | None = None) -> tuple[str, int] | None:
+    """Parse ``http://host:port``, ``host:port`` or ``[::1]:port``; None when invalid."""
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "//" + raw
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    if port is None:
+        if default_port is not None:
+            port = default_port
+        elif parsed.scheme == "https":
+            port = 443
+        elif parsed.scheme == "http":
+            port = 80
+        else:
+            return None
+    return host, int(port)
+
+
+def _first_stdout_line(proc: subprocess.CompletedProcess | None) -> str | None:
+    if proc is None or proc.returncode != 0:
+        return None
+    text = proc.stdout or ""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    lines = text.strip().splitlines()
+    return lines[0].strip() if lines else None
+
+
+def probe_homes(
+    env: BridgeEnv,
+    *,
+    distro: str | None = None,
+    runner: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> tuple[str | None, str | None]:
+    """Best-effort ``(linux_home, windows_home)`` using interop from either side.
+
+    Pure inputs, injected runner: tests never need a real Windows or WSL host.
+    """
+    run = runner or subprocess.run
+    linux_home, windows_home = env.linux_home, env.windows_home
+
+    if env.in_wsl and not windows_home:
+        exe = shutil.which("cmd.exe")
+        if exe:
+            proc: subprocess.CompletedProcess | None = None
+            try:
+                proc = run(
+                    [exe, "/d", "/c", "echo", "%USERPROFILE%"],
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                )
+            except (OSError, subprocess.SubprocessError):
+                proc = None
+            value = _first_stdout_line(proc)
+            if value and _DRIVE_RE.match(value):
+                windows_home = _clean_drive_path(value)
+            elif value and _is_unc(value):
+                windows_home = _clean_unc(value)
+
+    elif env.is_windows and distro and not linux_home:
+        exe = shutil.which("wsl.exe") or shutil.which("wsl")
+        if exe:
+            proc = None
+            try:
+                proc = run(
+                    [exe, "-d", distro, "-e", "sh", "-c", 'printf %s "$HOME"'],
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                )
+            except (OSError, subprocess.SubprocessError):
+                proc = None
+            value = _first_stdout_line(proc)
+            if value and value.startswith("/"):
+                linux_home = _clean_linux_path(value)
+
+    return linux_home, windows_home
