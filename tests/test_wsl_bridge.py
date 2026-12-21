@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import contextlib
 import os
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from harnessxgate import wsl_bridge
 
@@ -284,6 +286,270 @@ class TestDetectEnv(unittest.TestCase):
         self.assertFalse(env.is_windows)
         self.assertEqual(env.side, "linux")
         self.assertIsNone(env.wsl_version)
+
+
+def wsl_env(**overrides) -> wsl_bridge.BridgeEnv:
+    values = {
+        "in_wsl": True,
+        "distro": "Debian",
+        "wsl_version": "2",
+        "linux_home": "/home/eli",
+        "windows_home": r"C:\Users\Eli",
+        "system": "Linux",
+    }
+    values.update(overrides)
+    return wsl_bridge.BridgeEnv(**values)
+
+
+def full_probes(**overrides) -> wsl_bridge.DoctorProbes:
+    values = {
+        "windows_interop": lambda: True,
+        "wsl_interop": lambda: True,
+        "which_linux": lambda name: f"/usr/bin/{name}",
+        "which_windows": lambda name: f"C:\\Windows\\{name}.exe",
+        "path_exists": lambda path: True,
+        "port_open": lambda host, port, timeout: True,
+        "router_pick": lambda name: f"router:{name}",
+    }
+    values.update(overrides)
+    return wsl_bridge.DoctorProbes(**values)
+
+
+class TestDoctor(unittest.TestCase):
+    def rows_by_check(self, rows):
+        return {row.check: row for row in rows}
+
+    def test_wsl_happy_path(self) -> None:
+        rows = wsl_bridge.run_doctor(
+            wsl_env(),
+            full_probes(),
+            binaries=("opencode",),
+            ports=(("ollama", "127.0.0.1", 11434),),
+            command_samples=(("ask", ["opencode", "run", "hello"]),),
+        )
+        by_check = self.rows_by_check(rows)
+        self.assertEqual(by_check["platform"].status, wsl_bridge.PASS)
+        self.assertIn("Debian", by_check["wsl distro"].detail)
+        self.assertEqual(by_check["wsl version"].status, wsl_bridge.PASS)
+        self.assertEqual(by_check["interop"].status, wsl_bridge.PASS)
+        self.assertEqual(by_check["path windows->linux"].status, wsl_bridge.PASS)
+        self.assertEqual(by_check["path linux->windows"].status, wsl_bridge.PASS)
+        self.assertEqual(by_check["path round-trip"].status, wsl_bridge.PASS)
+        self.assertEqual(by_check["mounts"].status, wsl_bridge.PASS)
+        self.assertEqual(by_check["home mapping"].status, wsl_bridge.PASS)
+        self.assertEqual(by_check["binary opencode"].status, wsl_bridge.PASS)
+        self.assertIn("router:opencode", by_check["binary opencode"].detail)
+        self.assertEqual(by_check["port ollama"].status, wsl_bridge.PASS)
+        self.assertEqual(by_check["quoting ask"].status, wsl_bridge.PASS)
+
+    def test_interop_failure_is_fail(self) -> None:
+        rows = wsl_bridge.run_doctor(wsl_env(), full_probes(windows_interop=lambda: False))
+        row = self.rows_by_check(rows)["interop"]
+        self.assertEqual(row.status, wsl_bridge.FAIL)
+        self.assertIn("cmd.exe", row.detail)
+
+    def test_missing_mount_warns(self) -> None:
+        rows = wsl_bridge.run_doctor(wsl_env(), full_probes(path_exists=lambda path: False))
+        self.assertEqual(self.rows_by_check(rows)["mounts"].status, wsl_bridge.WARN)
+
+    def test_binary_missing_on_both_sides_fails(self) -> None:
+        rows = wsl_bridge.run_doctor(
+            wsl_env(),
+            full_probes(which_linux=lambda name: None, which_windows=lambda name: None),
+            binaries=("python",),
+        )
+        self.assertEqual(self.rows_by_check(rows)["binary python"].status, wsl_bridge.FAIL)
+
+    def test_binary_on_one_side_warns(self) -> None:
+        rows = wsl_bridge.run_doctor(
+            wsl_env(),
+            full_probes(which_windows=lambda name: None),
+            binaries=("python",),
+        )
+        self.assertEqual(self.rows_by_check(rows)["binary python"].status, wsl_bridge.WARN)
+
+    def test_closed_port_warns_with_nat_caveat(self) -> None:
+        rows = wsl_bridge.run_doctor(
+            wsl_env(),
+            full_probes(port_open=lambda host, port, timeout: False),
+            ports=(("ollama", "127.0.0.1", 11434),),
+        )
+        row = self.rows_by_check(rows)["port ollama"]
+        self.assertEqual(row.status, wsl_bridge.WARN)
+        self.assertIn("NAT", row.detail)
+
+    def test_plain_linux_platform_warns_and_interop_skips(self) -> None:
+        env = wsl_bridge.BridgeEnv(system="Linux")
+        rows = wsl_bridge.run_doctor(env)
+        by_check = self.rows_by_check(rows)
+        self.assertEqual(by_check["platform"].status, wsl_bridge.WARN)
+        self.assertEqual(by_check["interop"].status, wsl_bridge.SKIP)
+        self.assertEqual(by_check["mounts"].status, wsl_bridge.SKIP)
+        self.assertEqual(by_check["binary python"].status, wsl_bridge.SKIP)
+
+    def test_windows_host_uses_wsl_interop_probe(self) -> None:
+        env = wsl_bridge.BridgeEnv(is_windows=True, system="Windows")
+        rows = wsl_bridge.run_doctor(env, full_probes(wsl_interop=lambda: True))
+        self.assertEqual(self.rows_by_check(rows)["interop"].status, wsl_bridge.PASS)
+
+    def test_partial_home_mapping_warns(self) -> None:
+        rows = wsl_bridge.run_doctor(wsl_env(windows_home=None))
+        self.assertEqual(self.rows_by_check(rows)["home mapping"].status, wsl_bridge.WARN)
+
+    def test_quoting_samples_report_fail_and_warn(self) -> None:
+        rows = wsl_bridge.run_doctor(
+            wsl_env(),
+            full_probes(),
+            command_samples=(
+                ("bad", ["cmd", "line\r\nbreak"]),
+                ("warn", ["cmd", "$HOME"]),
+                ("clean", ["echo", "hi"]),
+            ),
+        )
+        by_check = self.rows_by_check(rows)
+        self.assertEqual(by_check["quoting bad"].status, wsl_bridge.FAIL)
+        self.assertEqual(by_check["quoting warn"].status, wsl_bridge.WARN)
+        self.assertEqual(by_check["quoting clean"].status, wsl_bridge.PASS)
+
+    def test_no_command_samples_skips_quoting(self) -> None:
+        rows = wsl_bridge.run_doctor(wsl_env(), full_probes())
+        self.assertEqual(self.rows_by_check(rows)["quoting"].status, wsl_bridge.SKIP)
+
+    def test_render_table_aligns_columns_and_summarises(self) -> None:
+        rows = [
+            wsl_bridge.DoctorRow("a", wsl_bridge.PASS, "ok"),
+            wsl_bridge.DoctorRow("bb", wsl_bridge.FAIL, "bad"),
+        ]
+        lines = wsl_bridge.render_doctor_table(rows).splitlines()
+        header = lines[0]
+        self.assertTrue(header.startswith("CHECK"))
+        self.assertIn("STATUS", header)
+        self.assertIn("DETAIL", header)
+        row_line = next(line for line in lines if line.startswith("bb"))
+        self.assertEqual(header.index("STATUS"), row_line.index(wsl_bridge.FAIL))
+        self.assertIn("1 PASS, 0 WARN, 1 FAIL, 0 SKIP", "\n".join(lines))
+
+    def test_exit_code_only_fails_on_fail(self) -> None:
+        self.assertEqual(wsl_bridge.doctor_exit_code([wsl_bridge.DoctorRow("a", wsl_bridge.WARN, "")]), 0)
+        self.assertEqual(wsl_bridge.doctor_exit_code([wsl_bridge.DoctorRow("a", wsl_bridge.FAIL, "")]), 1)
+
+
+class TestQuotingHazards(unittest.TestCase):
+    def codes(self, cmd, side="linux"):
+        return [hazard.code for hazard in wsl_bridge.detect_quoting_hazards(cmd, side=side)]
+
+    def test_clean_command(self) -> None:
+        self.assertEqual(self.codes(["python", "-c", "print(1)"]), [])
+
+    def test_crlf_is_fatal(self) -> None:
+        hazards = wsl_bridge.detect_quoting_hazards(["cmd", "line\r\nbreak"], side="linux")
+        self.assertTrue(any(h.code == "crlf" and h.level == wsl_bridge.FAIL for h in hazards))
+
+    def test_embedded_quote_warns(self) -> None:
+        self.assertIn("quote", self.codes(["echo", 'say "hi"']))
+
+    def test_empty_argument_warns(self) -> None:
+        self.assertIn("empty-arg", self.codes(["echo", ""]))
+
+    def test_trailing_backslash_before_space_warns(self) -> None:
+        self.assertIn("trailing-backslash", self.codes(["cmd", "C:\\Program Files\\"]))
+
+    def test_windows_side_flags_cmd_metacharacters(self) -> None:
+        self.assertIn("shell-metachar", self.codes(["cmd", "/c", "%PATH%"], side="windows"))
+        # `$` is not special to cmd.exe
+        self.assertNotIn("shell-metachar", self.codes(["cmd", "$HOME"], side="windows"))
+
+    def test_linux_side_flags_posix_metacharacters(self) -> None:
+        self.assertIn("shell-metachar", self.codes(["echo", "$HOME"], side="linux"))
+        self.assertIn("shell-metachar", self.codes(["echo", "a && b"], side="linux"))
+
+
+class TestLineEndingHazards(unittest.TestCase):
+    def codes(self, data):
+        return [hazard.code for hazard in wsl_bridge.detect_line_ending_hazards(data)]
+
+    def test_crlf_flagged(self) -> None:
+        self.assertIn("crlf", self.codes(b"#!/bin/sh\r\necho hi\r\n"))
+
+    def test_lf_clean(self) -> None:
+        self.assertEqual(self.codes(b"#!/bin/sh\necho hi\n"), [])
+
+    def test_bom_flagged(self) -> None:
+        self.assertIn("bom", self.codes(b"\xef\xbb\xbf#!/bin/sh\n"))
+
+    def test_lone_cr_flagged(self) -> None:
+        self.assertIn("cr", self.codes("a\rb"))
+
+
+class TestLiveProbes(unittest.TestCase):
+    def test_plain_linux_has_no_windows_probes(self) -> None:
+        env = wsl_bridge.BridgeEnv(system="Linux")
+        with mock.patch.object(wsl_bridge.shutil, "which", return_value=None):
+            probes = wsl_bridge.live_probes(env)
+        self.assertIsNone(probes.windows_interop())
+        self.assertIsNone(probes.which_windows("python"))
+
+    def test_wsl_interop_uses_cmd_exe_without_shell(self) -> None:
+        env = wsl_env()
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"", stderr=b"")
+        with (
+            mock.patch.object(wsl_bridge.shutil, "which", return_value="/mnt/c/Windows/system32/cmd.exe"),
+            mock.patch.object(wsl_bridge.subprocess, "run", return_value=completed) as run,
+        ):
+            probes = wsl_bridge.live_probes(env)
+            self.assertTrue(probes.windows_interop())
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[0], "/mnt/c/Windows/system32/cmd.exe")
+        self.assertFalse(run.call_args.kwargs.get("shell", False))
+
+    def test_windows_which_queries_where(self) -> None:
+        env = wsl_env()
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="C:\\Python313\\python.exe\n", stderr=""
+        )
+        with (
+            mock.patch.object(wsl_bridge.shutil, "which", return_value="/mnt/c/Windows/system32/cmd.exe"),
+            mock.patch.object(wsl_bridge.subprocess, "run", return_value=completed) as run,
+        ):
+            probes = wsl_bridge.live_probes(env)
+            self.assertEqual(probes.which_windows("python"), "C:\\Python313\\python.exe")
+        argv = run.call_args.args[0]
+        self.assertIn("where", argv)
+        self.assertIn("python", argv)
+
+    def test_linux_which_from_windows_goes_through_wsl(self) -> None:
+        env = wsl_bridge.BridgeEnv(is_windows=True, system="Windows")
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout="/usr/bin/python3\n", stderr="")
+        with (
+            mock.patch.object(wsl_bridge.shutil, "which", return_value="C:\\Windows\\system32\\wsl.exe"),
+            mock.patch.object(wsl_bridge.subprocess, "run", return_value=completed) as run,
+        ):
+            probes = wsl_bridge.live_probes(env, distro="Debian")
+            self.assertEqual(probes.which_linux("python"), "/usr/bin/python3")
+        argv = run.call_args.args[0]
+        self.assertIn("-d", argv)
+        self.assertIn("Debian", argv)
+
+    def test_port_probe_reports_open_and_closed(self) -> None:
+        env = wsl_env()
+
+        class _Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with mock.patch.object(wsl_bridge.socket, "create_connection", return_value=_Conn()):
+            probes = wsl_bridge.live_probes(env)
+            self.assertTrue(probes.port_open("127.0.0.1", 1234, 0.1))
+        with mock.patch.object(wsl_bridge.socket, "create_connection", side_effect=OSError("refused")):
+            probes = wsl_bridge.live_probes(env)
+            self.assertFalse(probes.port_open("127.0.0.1", 1234, 0.1))
+
+    def test_router_pick_is_passed_through(self) -> None:
+        probes = wsl_bridge.live_probes(wsl_env(), router_pick=lambda name: f"pick:{name}")
+        self.assertEqual(probes.router_pick("opencode"), "pick:opencode")
 
 
 if __name__ == "__main__":

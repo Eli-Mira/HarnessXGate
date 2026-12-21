@@ -22,6 +22,10 @@ import pathlib
 import platform
 import posixpath
 import re
+import shutil
+import socket
+import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 
 WINDOWS = "windows"
@@ -319,4 +323,473 @@ def detect_env(
         linux_home=linux_home,
         windows_home=windows_home,
         system=system,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Doctor: PASS / WARN / FAIL diagnostics
+# ---------------------------------------------------------------------------
+
+PASS = "PASS"
+WARN = "WARN"
+FAIL = "FAIL"
+SKIP = "SKIP"
+
+DEFAULT_BINARIES = ("opencode", "python", "node", "adb")
+
+
+@dataclass(frozen=True)
+class DoctorRow:
+    check: str
+    status: str
+    detail: str
+
+
+@dataclass
+class DoctorProbes:
+    """Injectable environment probes.
+
+    Every field defaults to ``None`` so ``run_doctor`` is deterministic and
+    offline unless the caller supplies live probes (``live_probes``).
+    """
+
+    windows_interop: Callable[[], bool | None] | None = None
+    wsl_interop: Callable[[], bool | None] | None = None
+    which_linux: Callable[[str], str | None] | None = None
+    which_windows: Callable[[str], str | None] | None = None
+    path_exists: Callable[[str], bool] | None = None
+    port_open: Callable[[str, int, float], bool] | None = None
+    router_pick: Callable[[str], str | None] | None = None
+
+
+@dataclass(frozen=True)
+class Hazard:
+    code: str
+    level: str
+    message: str
+
+
+def detect_quoting_hazards(cmd: list[str], *, side: str) -> list[Hazard]:
+    """Flag argv elements that commonly break when crossing the WSL boundary.
+
+    This never blocks execution: argv lists are passed without a shell, so the
+    warnings describe what happens if the same command is later routed through
+    ``cmd.exe``, PowerShell or ``sh -lc``.
+    """
+    hazards: list[Hazard] = []
+    for index, raw in enumerate(cmd):
+        arg = str(raw)
+        n = index + 1
+        if "\r" in arg or "\n" in arg:
+            hazards.append(
+                Hazard("crlf", FAIL, f"argument {n} contains a newline/CR; Windows and Linux tools will disagree")
+            )
+        if arg == "":
+            hazards.append(
+                Hazard("empty-arg", WARN, f"argument {n} is empty; some Windows quoting paths drop empty arguments")
+            )
+        if '"' in arg:
+            hazards.append(
+                Hazard("quote", WARN, f"argument {n} contains a double quote; cmd.exe, PowerShell and bash re-quote it differently")
+            )
+        if arg.endswith("\\") and " " in arg:
+            hazards.append(
+                Hazard(
+                    "trailing-backslash",
+                    WARN,
+                    f"argument {n} ends with a backslash after a space; Windows argv re-quoting can escape the following quote",
+                )
+            )
+        if side == WINDOWS:
+            if any(ch in arg for ch in "&|<>^%!"):
+                hazards.append(
+                    Hazard(
+                        "shell-metachar",
+                        WARN,
+                        f"argument {n} contains cmd.exe/PowerShell metacharacters; safe as argv, interpreted if you invoke a shell",
+                    )
+                )
+        elif any(ch in arg for ch in "&|<>;$`"):
+            hazards.append(
+                Hazard(
+                    "shell-metachar",
+                    WARN,
+                    f"argument {n} contains POSIX shell metacharacters; safe with -e exec, interpreted if you wrap it in sh -lc",
+                )
+            )
+    return hazards
+
+
+def detect_line_ending_hazards(data: bytes | bytearray | str) -> list[Hazard]:
+    """Flag CRLF / lone CR / UTF-8 BOM in scripts or command text."""
+    if isinstance(data, (bytes, bytearray)):
+        raw = bytes(data)
+        text = raw.decode("utf-8", "replace")
+        has_bom = raw.startswith(b"\xef\xbb\xbf")
+    else:
+        text = str(data)
+        has_bom = text.startswith("\ufeff")
+    hazards: list[Hazard] = []
+    if has_bom:
+        hazards.append(Hazard("bom", WARN, "UTF-8 BOM: bash/shebang scripts and many Linux tools choke on it"))
+    if "\r\n" in text:
+        hazards.append(
+            Hazard("crlf", WARN, "CRLF line endings: bash/sh scripts and shebangs break; pin LF via .gitattributes")
+        )
+    elif re.search(r"\r(?!\n)", text):
+        hazards.append(Hazard("cr", WARN, "lone CR: classic Mac line endings; most tools misread them"))
+    return hazards
+
+
+def _platform_row(env: BridgeEnv) -> DoctorRow:
+    if env.is_windows:
+        return DoctorRow("platform", PASS, "Windows host")
+    if env.in_wsl:
+        return DoctorRow("platform", PASS, f"WSL guest ({env.system})")
+    return DoctorRow("platform", WARN, f"{env.system} host: not WSL or Windows; bridge checks are limited")
+
+
+def _distro_row(env: BridgeEnv) -> DoctorRow:
+    if env.distro:
+        return DoctorRow("wsl distro", PASS, f"distro: {env.distro}")
+    if env.is_windows:
+        return DoctorRow("wsl distro", WARN, "no WSL distro selected (pass --distro or set HARNESSXGATE_WSL_DISTRO)")
+    return DoctorRow("wsl distro", WARN, "not inside WSL; distro unknown (pass --distro for UNC translation)")
+
+
+def _version_row(env: BridgeEnv) -> DoctorRow:
+    if env.wsl_version:
+        return DoctorRow("wsl version", PASS, f"WSL{env.wsl_version}")
+    if env.in_wsl:
+        return DoctorRow("wsl version", WARN, "WSL version not detected from /proc/version")
+    return DoctorRow("wsl version", SKIP, "only reported inside WSL")
+
+
+def _interop_row(env: BridgeEnv, probes: DoctorProbes) -> DoctorRow:
+    if env.in_wsl:
+        ok = probes.windows_interop() if probes.windows_interop else None
+        if ok is True:
+            return DoctorRow("interop", PASS, "cmd.exe / powershell.exe can be invoked from WSL")
+        if ok is False:
+            return DoctorRow(
+                "interop",
+                FAIL,
+                "cannot invoke cmd.exe / powershell.exe from WSL (check /etc/wsl.conf [interop] enabled=true and the WSLInterop binfmt entry)",
+            )
+        return DoctorRow("interop", SKIP, "live interop probe unavailable")
+    if env.is_windows:
+        ok = probes.wsl_interop() if probes.wsl_interop else None
+        if ok is True:
+            return DoctorRow("interop", PASS, "wsl.exe can be invoked from Windows")
+        if ok is False:
+            return DoctorRow("interop", FAIL, "wsl.exe missing or not runnable (install WSL: wsl --install)")
+        return DoctorRow("interop", SKIP, "live interop probe unavailable")
+    return DoctorRow("interop", SKIP, "not a WSL/Windows host")
+
+
+def _path_rows(env: BridgeEnv) -> list[DoctorRow]:
+    rows: list[DoctorRow] = []
+
+    win_samples = [r"C:\Users\Public\file.txt", r"D:\Work\my project"]
+    if env.distro:
+        win_samples.append(f"\\\\wsl.localhost\\{env.distro}\\home\\sample user\\proj")
+    converted = 0
+    errors: list[str] = []
+    example = ""
+    for sample in win_samples:
+        try:
+            result = windows_to_linux(sample, distro=env.distro)
+            converted += 1
+            example = example or f"{sample} -> {result}"
+        except BridgePathError as exc:
+            errors.append(str(exc))
+    detail = f"{converted}/{len(win_samples)} converted"
+    if example:
+        detail += f" (e.g. {example})"
+    if errors:
+        detail += f"; first error: {errors[0]}"
+    rows.append(DoctorRow("path windows->linux", FAIL if errors else PASS, detail))
+
+    linux_samples = ["/mnt/c/Users/Public", "/mnt/d/Work/my project"]
+    if env.distro:
+        linux_samples.append(env.linux_home or "/home/sample")
+    converted = 0
+    errors = []
+    example = ""
+    for sample in linux_samples:
+        try:
+            result = linux_to_windows(sample, distro=env.distro)
+            converted += 1
+            example = example or f"{sample} -> {result}"
+        except BridgePathError as exc:
+            errors.append(str(exc))
+    detail = f"{converted}/{len(linux_samples)} converted"
+    if example:
+        detail += f" (e.g. {example})"
+    if not env.distro:
+        detail += "; drive samples only, pass --distro to test UNC translation"
+    if errors:
+        detail += f"; first error: {errors[0]}"
+    rows.append(DoctorRow("path linux->windows", FAIL if errors else PASS, detail))
+
+    original = "/mnt/c/Users/Public"
+    try:
+        windows_form = linux_to_windows(original, distro=env.distro)
+        back = windows_to_linux(windows_form, distro=env.distro)
+        rows.append(
+            DoctorRow(
+                "path round-trip",
+                PASS if back == original else FAIL,
+                f"{original} -> {windows_form} -> {back}",
+            )
+        )
+    except BridgePathError as exc:
+        rows.append(DoctorRow("path round-trip", FAIL, str(exc)))
+    return rows
+
+
+def _mount_rows(env: BridgeEnv, probes: DoctorProbes) -> list[DoctorRow]:
+    if not env.in_wsl:
+        return [DoctorRow("mounts", SKIP, "drvfs mount layout is only checked inside WSL")]
+    if probes.path_exists is None:
+        return [DoctorRow("mounts", SKIP, "mount probe unavailable")]
+    if probes.path_exists("/mnt/c"):
+        return [DoctorRow("mounts", PASS, "/mnt/c present")]
+    return [
+        DoctorRow(
+            "mounts",
+            WARN,
+            "C: is not mounted at /mnt/c; path translation assumes the default /mnt/<drive> layout (custom automount root?)",
+        )
+    ]
+
+
+def _home_row(env: BridgeEnv) -> DoctorRow:
+    pairs = home_pairs(linux_home=env.linux_home, windows_home=env.windows_home, distro=env.distro)
+    if not pairs:
+        return DoctorRow("home mapping", WARN, "no home directories detected")
+    detail = "; ".join(f"{pair.linux} <-> {pair.windows}" for pair in pairs)
+    complete = bool(env.linux_home and env.windows_home and env.distro)
+    if complete:
+        return DoctorRow("home mapping", PASS, detail)
+    return DoctorRow("home mapping", WARN, f"partial mapping: {detail}")
+
+
+def _binary_rows(env: BridgeEnv, probes: DoctorProbes, binaries: tuple[str, ...]) -> list[DoctorRow]:
+    rows: list[DoctorRow] = []
+    for name in binaries:
+        lin = probes.which_linux(name) if probes.which_linux else None
+        win = probes.which_windows(name) if probes.which_windows else None
+        has_linux = probes.which_linux is not None
+        has_windows = probes.which_windows is not None
+        pick = probes.router_pick(name) if probes.router_pick else None
+        parts: list[str] = []
+        if has_linux:
+            parts.append(f"linux={lin or 'missing'}")
+        if has_windows:
+            parts.append(f"windows={win or 'missing'}")
+        if pick:
+            parts.append(f"router={pick}")
+        detail = "; ".join(parts) or "no probe available"
+        if not has_linux and not has_windows:
+            status = SKIP
+        elif lin and win:
+            status = PASS
+        elif lin or win:
+            status = WARN
+        else:
+            status = FAIL
+        rows.append(DoctorRow(f"binary {name}", status, detail))
+    return rows
+
+
+def _port_rows(env: BridgeEnv, probes: DoctorProbes, ports: tuple[tuple[str, str, int], ...]) -> list[DoctorRow]:
+    if not ports:
+        return [DoctorRow("ports", SKIP, "no ports configured")]
+    rows: list[DoctorRow] = []
+    nat_caveat = (
+        " WSL2 NAT caveat: Windows->WSL localhost needs localhostForwarding=true, and WSL->Windows should use the host IP"
+        " (or enable mirrored networking)."
+        if env.in_wsl
+        else ""
+    )
+    for label, host, port in ports:
+        if probes.port_open is None:
+            rows.append(DoctorRow(f"port {label}", SKIP, f"{host}:{port} (live probe unavailable)"))
+            continue
+        if probes.port_open(host, port, 0.3):
+            rows.append(DoctorRow(f"port {label}", PASS, f"{host}:{port} reachable"))
+        else:
+            rows.append(DoctorRow(f"port {label}", WARN, f"{host}:{port} not reachable.{nat_caveat}"))
+    return rows
+
+
+def _quoting_rows(env: BridgeEnv, command_samples: tuple[tuple[str, list[str]], ...]) -> list[DoctorRow]:
+    if not command_samples:
+        return [DoctorRow("quoting", SKIP, "no command samples (pass --cmd ...)")]
+    side = WINDOWS if env.is_windows else LINUX
+    rows: list[DoctorRow] = []
+    for label, argv in command_samples:
+        hazards = detect_quoting_hazards(argv, side=side)
+        if any(h.level == FAIL for h in hazards):
+            status = FAIL
+        elif hazards:
+            status = WARN
+        else:
+            status = PASS
+        detail = "; ".join(f"{h.code}: {h.message}" for h in hazards) or "no quoting/line-ending hazards"
+        rows.append(DoctorRow(f"quoting {label}", status, detail))
+    return rows
+
+
+def run_doctor(
+    env: BridgeEnv,
+    probes: DoctorProbes | None = None,
+    *,
+    binaries: tuple[str, ...] = DEFAULT_BINARIES,
+    ports: tuple[tuple[str, str, int], ...] = (),
+    command_samples: tuple[tuple[str, list[str]], ...] = (),
+) -> list[DoctorRow]:
+    """Run every bridge diagnostic and return the PASS/WARN/FAIL rows."""
+    probes = probes or DoctorProbes()
+    rows = [_platform_row(env), _distro_row(env), _version_row(env), _interop_row(env, probes)]
+    rows.extend(_path_rows(env))
+    rows.extend(_mount_rows(env, probes))
+    rows.append(_home_row(env))
+    rows.extend(_binary_rows(env, probes, binaries))
+    rows.extend(_port_rows(env, probes, ports))
+    rows.extend(_quoting_rows(env, command_samples))
+    return rows
+
+
+def render_doctor_table(rows: list[DoctorRow]) -> str:
+    """Render rows as a fixed-width ASCII table plus a status summary."""
+    headers = ("CHECK", "STATUS", "DETAIL")
+    table = [(row.check, row.status, row.detail) for row in rows]
+    widths = [len(header) for header in headers]
+    for row in table:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+
+    def fmt(row: tuple[str, str, str]) -> str:
+        return "  ".join(cell.ljust(widths[index]) for index, cell in enumerate(row)).rstrip()
+
+    lines = [fmt(headers), "  ".join("-" * width for width in widths)]
+    lines.extend(fmt(row) for row in table)
+    counts = {status: sum(1 for row in rows if row.status == status) for status in (PASS, WARN, FAIL, SKIP)}
+    lines.append("")
+    lines.append(f"{counts[PASS]} PASS, {counts[WARN]} WARN, {counts[FAIL]} FAIL, {counts[SKIP]} SKIP")
+    return "\n".join(lines)
+
+
+def doctor_exit_code(rows: list[DoctorRow]) -> int:
+    """FAIL rows make the command exit non-zero; WARN is informational."""
+    return 1 if any(row.status == FAIL for row in rows) else 0
+
+
+# ---------------------------------------------------------------------------
+# Live probes (only used by the CLI; tests inject fakes instead)
+# ---------------------------------------------------------------------------
+
+def live_probes(
+    env: BridgeEnv,
+    *,
+    distro: str | None = None,
+    router_pick: Callable[[str], str | None] | None = None,
+) -> DoctorProbes:
+    """Build real probes for ``run_doctor`` on the current host."""
+
+    def _first_line(stdout: str | bytes | None, returncode: int) -> str | None:
+        text = stdout.decode("utf-8", "replace") if isinstance(stdout, bytes) else (stdout or "")
+        lines = text.strip().splitlines()
+        return lines[0].strip() if returncode == 0 and lines else None
+
+    def windows_interop() -> bool | None:
+        if not env.in_wsl:
+            return None
+        exe = shutil.which("cmd.exe")
+        if not exe:
+            return False
+        try:
+            proc = subprocess.run(
+                [exe, "/d", "/c", "exit", "0"], check=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=5.0
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return proc.returncode == 0
+
+    def wsl_interop() -> bool | None:
+        if not env.is_windows:
+            return None
+        exe = shutil.which("wsl.exe") or shutil.which("wsl")
+        if not exe:
+            return False
+        try:
+            proc = subprocess.run(
+                [exe, "--status"], check=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=5.0
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return proc.returncode == 0
+
+    def which_linux(name: str) -> str | None:
+        if not env.is_windows:
+            return shutil.which(name)
+        if not distro:
+            return None
+        exe = shutil.which("wsl.exe") or shutil.which("wsl")
+        if not exe:
+            return None
+        try:
+            proc = subprocess.run(
+                [exe, "-d", distro, "-e", "sh", "-c", 'command -v "$1"', "sh", name],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return _first_line(proc.stdout, proc.returncode)
+
+    def which_windows(name: str) -> str | None:
+        if env.is_windows:
+            return shutil.which(name) or shutil.which(name + ".exe")
+        if not env.in_wsl:
+            return None
+        exe = shutil.which("cmd.exe")
+        if not exe:
+            return None
+        try:
+            proc = subprocess.run(
+                [exe, "/d", "/c", "where", name],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return _first_line(proc.stdout, proc.returncode)
+
+    def path_exists(path: str) -> bool:
+        return pathlib.Path(path).exists()
+
+    def port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    return DoctorProbes(
+        windows_interop=windows_interop,
+        wsl_interop=wsl_interop,
+        which_linux=which_linux,
+        which_windows=which_windows,
+        path_exists=path_exists,
+        port_open=port_open,
+        router_pick=router_pick,
     )
