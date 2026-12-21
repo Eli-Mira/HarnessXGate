@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from harnessxgate import cli, wsl_bridge
+from harnessxgate import cli, router, wsl_bridge
 
 
 @contextlib.contextmanager
@@ -819,6 +819,37 @@ class TestCliBridge(unittest.TestCase):
         rc, _, err = self.run_cli(["bridge"])
         self.assertEqual(rc, 2)
         self.assertIn("usage", err)
+
+
+class TestRouterWiring(unittest.TestCase):
+    def test_win_to_wsl_delegates_to_bridge(self) -> None:
+        with mock.patch.object(wsl_bridge, "windows_to_linux", return_value="/mnt/x") as convert:
+            self.assertEqual(router._win_to_wsl_path(r"C:\x"), "/mnt/x")
+        convert.assert_called_once_with(r"C:\x")
+
+    def test_wsl_unc_delegates_to_bridge(self) -> None:
+        expected = "\\\\wsl.localhost\\Debian\\home\\eli\\x"
+        with (
+            mock.patch.object(router, "_wsl_distro", return_value="Debian"),
+            mock.patch.object(router, "_wsl_home", return_value="/home/eli"),
+            mock.patch.object(wsl_bridge, "linux_to_windows", return_value=expected) as convert,
+        ):
+            self.assertEqual(str(router._wsl_unc("x")), expected)
+        convert.assert_called_once_with("/home/eli/x", distro="Debian")
+
+    def test_wsl_unc_handles_windows_style_home(self) -> None:
+        with (
+            mock.patch.object(router, "_wsl_distro", return_value="Debian"),
+            mock.patch.object(router, "_wsl_home", return_value=r"C:\Users\Eli"),
+        ):
+            # A Windows-style WSL home lives on drvfs, so its Windows form is the drive path itself.
+            self.assertEqual(
+                str(router._wsl_unc(".config\\opencode\\service.json")),
+                "C:\\Users\\Eli\\.config\\opencode\\service.json",
+            )
+
+    def test_win_to_wsl_normalises_drive_paths(self) -> None:
+        self.assertEqual(router._win_to_wsl_path("c:/Work//my app/"), "/mnt/c/Work/my app")
 
 
 if __name__ == "__main__":

@@ -45,6 +45,7 @@ import urllib.request
 import uuid
 from typing import Any
 
+from harnessxgate import wsl_bridge
 from harnessxgate.routing_profiles import describe_profiles, routes_for_engine
 from harnessxgate.store import FleetStore
 
@@ -102,7 +103,11 @@ def _wsl_home() -> str:
 
 
 def _wsl_unc(rel: str) -> pathlib.Path:
-    return pathlib.Path("\\\\wsl.localhost\\" + _wsl_distro() + "\\" + _wsl_home().replace("/", "\\") + "\\" + rel)
+    """Windows UNC path for a file inside the WSL home (\\\\wsl.localhost\\<distro>\\...)."""
+    distro = _wsl_distro()
+    home = wsl_bridge.windows_to_linux(_wsl_home(), distro=distro)
+    linux_path = home.rstrip("/") + "/" + rel.replace("\\", "/").lstrip("/")
+    return pathlib.Path(wsl_bridge.linux_to_windows(linux_path, distro=distro))
 
 
 @contextlib.contextmanager
@@ -512,16 +517,9 @@ def _get_ollama_url() -> str:
     ).rstrip("/")
 
 
-_WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/]")
-
-
 def _win_to_wsl_path(path_str: str) -> str:
-    s = str(path_str).strip()
-    m = _WIN_DRIVE_RE.match(s)
-    if m:
-        rest = s[2:].replace("\\", "/")
-        return f"/mnt/{m.group(1).lower()}{rest}"
-    return pathlib.Path(s).resolve().as_posix()
+    """Translate a Windows path (drive or WSL UNC) to its Linux/WSL form."""
+    return wsl_bridge.windows_to_linux(path_str)
 
 
 def _resolve_copilot_bin() -> str | None:
