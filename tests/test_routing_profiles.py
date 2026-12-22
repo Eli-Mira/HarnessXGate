@@ -29,6 +29,7 @@ FREE_PROVIDERS = {
     "aihorde",
     "apisfreellm",
     "kitani",
+    "nara",
     "pollinations",
     "openrouter",
     "opencode",

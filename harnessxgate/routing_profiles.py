@@ -48,6 +48,9 @@ KNOWN_ENGINES: tuple[str, ...] = ("opencode", "copilot", "freellmapi", "deepai",
 
 TASK_ROUTING_PROFILES: dict[str, list[str]] = {
     "quick": [
+        # Temporary Nara Router free routes (remove to disconnect)
+        "opencode:nara/mistral-medium-free",
+        "opencode:nara/glm-5.3-flash-free",
         "opencode:openrouter/nvidia/nemotron-3.5-lightning:free",
         "opencode:pollinations/z-ai/glm-5.3-flash",
         "opencode:inferway/z-ai/glm-5.3-flash",
@@ -65,6 +68,9 @@ TASK_ROUTING_PROFILES: dict[str, list[str]] = {
         "opencode:aihorde/Qwen/Qwen4-35B-A3B",
     ],
     "coding": [
+        # Temporary Nara Router free routes (remove to disconnect)
+        "opencode:nara/mistral-medium-free",
+        "opencode:nara/glm-5.3-flash-free",
         "opencode:pollinations/openai/gpt-5.3-codex",
         "opencode:inferway/anthropic/claude-opus-5.5",
         "opencode:inferway/openai/gpt-6.2-sol",
@@ -137,6 +143,30 @@ TASK_ROUTING_PROFILES: dict[str, list[str]] = {
         "opencode:inferway/deepseek/deepseek-v4.1-uncensored",
         "opencode:apisfreellm/free-ai",
     ],
+}
+
+# Kitani free-tier routes (non-uncensored only). Appended as fallbacks so the
+# curated best models above stay first; uncensored/abliterated models are for
+# personal use and deliberately never routed through the fleet.
+KITANI_FREE_ROUTES: tuple[str, ...] = (
+    "opencode:kitani/qwen/qwen4-35b-a3b",
+    "opencode:kitani/qwen/qwen3.8-27b-antislop",
+    "opencode:kitani/qwen/qwen3.8-27b-swift",
+    "opencode:kitani/google/gemma-4-31b-it",
+    "opencode:kitani/google/gemma-4-26b-a4b-it",
+    "opencode:kitani/mistralai/mistral-small-3.2-24b-instruct",
+    "opencode:kitani/nvidia/nemotron-3-nano-30b-a3b",
+    "opencode:kitani/kitani/clover-2",
+)
+
+
+def _with_kitani_fallbacks(routes: list[str]) -> list[str]:
+    """Curated routes first, then the Kitani free tail without duplicates."""
+    return routes + [route for route in KITANI_FREE_ROUTES if route not in routes]
+
+
+TASK_ROUTING_PROFILES = {
+    task: _with_kitani_fallbacks(routes) for task, routes in TASK_ROUTING_PROFILES.items()
 }
 
 # ---------------------------------------------------------------------------
