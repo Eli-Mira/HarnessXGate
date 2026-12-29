@@ -89,7 +89,7 @@ def classify_skill_category(text: str) -> SkillCategory:
         hits = len(re.findall(pattern, low))
         if hits:
             scores[cat] = scores.get(cat, 0) + hits
-    return max(scores, key=scores.get) if scores else SkillCategory.UNKNOWN
+    return max(scores, key=lambda c: scores[c]) if scores else SkillCategory.UNKNOWN
 
 
 def _sha256_text(text: str) -> str:
@@ -397,7 +397,7 @@ class SkillPackRegistry:
     ) -> list[str]:
         menu = "\n".join(f"- {s.name}: {s.description[:140]}" for s in shortlist)
         ask_prompt = (
-            f"Select up to {count} skill names from the list below for a `{role}` mission.\n"
+            f"Choose up to {count} skill names from the list below for a `{role}` mission.\n"
             f"Return ONLY a JSON array of exact skill names.\n\n"
             f"Mission:\n{task_text[:800]}\n\nAvailable skills:\n{menu}"
         )

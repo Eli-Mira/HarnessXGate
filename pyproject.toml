@@ -13,6 +13,16 @@ authors = [{ name = "EliLain" }]
 keywords = ["ai", "mcp", "router", "opencode", "copilot", "ollama", "free-llm", "failover"]
 dependencies = []
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=7.0",
+    "ruff>=0.14",
+    "mypy>=1.14",
+    "bandit>=1.8",
+    "pre-commit>=4.0",
+]
+
 [project.urls]
 Homepage = "https://github.com/Eli-Mira/HarnessXGate"
 Repository = "https://github.com/Eli-Mira/HarnessXGate"
@@ -23,3 +33,30 @@ harnessxgate = "harnessxgate.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["harnessxgate*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = true
+no_implicit_optional = true
+
+[tool.coverage.run]
+source = ["harnessxgate"]
+omit = ["harnessxgate/__main__.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+
+[tool.bandit]
+exclude_dirs = ["tests", "archive", ".build-venv", "build", "dist"]
+# All subprocess calls use explicit argv lists without shell=True and validated binaries/args.
+skips = ["B404", "B603"]

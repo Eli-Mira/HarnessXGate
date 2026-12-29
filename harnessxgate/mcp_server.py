@@ -330,11 +330,20 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _write(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    payload = json.dumps(obj, ensure_ascii=False) + "\n"
+    try:
+        sys.stdout.write(payload)
+    except UnicodeEncodeError:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 
 
 def serve_stdio() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
     for raw in sys.stdin:
         line = raw.lstrip("\ufeff").strip()
         if not line:

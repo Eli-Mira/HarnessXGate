@@ -6,9 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.10", "3.12"]
@@ -21,12 +25,72 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
-      - name: Install pytest
-        run: python -m pip install --upgrade pip pytest
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip "pytest>=8.0" "pytest-cov>=7.0"
 
       - name: Verify stdlib-only syntax
         run: python -m compileall -q harnessxgate
 
-      - name: Run unit test suite
-        run: python -m pytest -v
+      - name: Run unit test suite with coverage
+        run: python -m pytest -v --cov=harnessxgate --cov-report=term-missing --cov-report=xml --cov-fail-under=80
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: coverage.xml
+          if-no-files-found: warn
+
+  lint-type-security:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install lint, typecheck, and security tools
+        run: python -m pip install --upgrade pip "ruff>=0.14" "mypy>=1.14" "bandit[toml]>=1.8" "zizmor>=1.10"
+
+      - name: Lint with ruff
+        run: ruff check harnessxgate tests
+
+      - name: Type check with mypy
+        run: mypy harnessxgate
+
+      - name: Security scan with bandit
+        run: bandit -c pyproject.toml -r harnessxgate -ll
+
+      - name: Audit GitHub Actions security with zizmor
+        run: zizmor --min-severity medium .github/workflows/
+
+      - name: Secret scan with gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lint GitHub Actions workflows with actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VERSION="1.7.12"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          ARCHIVE="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          BASE_URL="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
+          curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+          curl -fsSL "${BASE_URL}/actionlint_${ACTIONLINT_VERSION}_checksums.txt" -o "${TMP_DIR}/checksums.txt"
+          (cd "$TMP_DIR" && grep " ${ARCHIVE}$" checksums.txt | sha256sum -c -)
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR" actionlint
+          "${TMP_DIR}/actionlint" .github/workflows/*.yml

@@ -1,28 +1,36 @@
 # HarnessXGate
 
-Multi-engine model router, local web dashboard, CLI (`hxg`), and stdio MCP server built on the Python standard library with zero external runtime dependencies.
+[![CI](https://github.com/Eli-Mira/HarnessXGate/actions/workflows/ci.yml/badge.svg)](https://github.com/Eli-Mira/HarnessXGate/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Zero Runtime Deps](https://img.shields.io/badge/dependencies-zero%20stdlib--only-brightgreen.svg)](#)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
-Combine OpenCode, GitHub Copilot CLI, FreeLLMAPI / OpenAI-compatible endpoints, and Ollama behind one dashboard, one CLI, and one MCP server. When an engine hits a rate limit or goes offline, HarnessXGate tracks the cooldown and fails over automatically to the next healthy route.
+Unified autonomous project maker, 5-engine model router with adaptive telemetry failover, cross-agent context seeder, pluggable `affaan-m/ecc` skill orchestrator, local web/app Command Center (`:7878` with live SSE streaming & Mission Inspector), CLI (`hxg`), and stdio MCP server — built strictly on the Python 3.10+ standard library with **zero external runtime dependencies**.
+
+Combine **OpenCode**, **GitHub Copilot CLI**, **FreeLLMAPI / OpenAI-compatible endpoints**, **DeepAI Code**, and **Ollama** behind one dashboard, one CLI, and one MCP server. When an engine hits a rate limit or goes offline, HarnessXGate persists per-model cooldowns in SQLite WAL and fails over automatically using rolling telemetry.
 
 > **Requirements:** Python 3.10+ (standard library only).
+> **Desktop App Mode:** `HarnessXGate.exe` (or `hxg app`) runs the lightweight loopback daemon and opens a standalone frameless browser app window (Edge/Chrome `--app=http://127.0.0.1:<port>`), avoiding Electron's RAM overhead while feeling like a native desktop app.
 
 ---
 
-## One-Command Install (Opens the Web App Automatically)
+## One-Command Install (Pinned Release · Checksum-Verifiable)
+
+Installers pin to a release tag (`HARNESSXGATE_REF`, default `v2.0.0`) rather than floating `main`, and support optional `HARNESSXGATE_ARCHIVE_SHA256` verification.
 
 ### Windows — Command Prompt (`cmd`)
 ```cmd
-curl -fsSL https://raw.githubusercontent.com/Eli-Mira/HarnessXGate/main/install.cmd -o "%TEMP%\hxg.cmd" && "%TEMP%\hxg.cmd"
+curl -fsSL https://raw.githubusercontent.com/Eli-Mira/HarnessXGate/v2.0.0/install.cmd -o "%TEMP%\hxg.cmd" && "%TEMP%\hxg.cmd"
 ```
 
 ### Windows — PowerShell
 ```powershell
-irm https://raw.githubusercontent.com/Eli-Mira/HarnessXGate/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Eli-Mira/HarnessXGate/v2.0.0/install.ps1 | iex
 ```
 
 ### macOS / Linux / WSL
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Eli-Mira/HarnessXGate/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Eli-Mira/HarnessXGate/v2.0.0/install.sh | bash
 ```
 
 ### Or via `pip`
@@ -51,13 +59,16 @@ hxg
 
 | Command | What it does |
 |---|---|
-| `hxg` (or `hxg ui`) | Starts the live web dashboard at `http://127.0.0.1:7878` |
-| `hxg ask "your prompt"` | Runs a prompt with automatic model & engine failover (`--task quick\|code\|deep\|review`) |
-| `hxg health` | Shows which AI engines are ready right now |
-| `hxg status` | Shows active running workers, engine counts, and recent events |
+| `hxg` (or `hxg ui` / `hxg app`) | Starts the live Command Center at `http://127.0.0.1:7878` (browser or standalone frameless browser app window) |
+| `hxg ask "your prompt"` | Runs a prompt with automatic model & adaptive engine failover (`--task quick\|code\|deep\|review`) |
+| `hxg health` / `hxg catalog` | Shows live engine health, model discovery catalog, and per-model rate-limit cooldowns |
+| `hxg status` | Shows active running workers, rolling telemetry, and recent events |
+| `hxg context list\|seed` | Ingests & redacts prior Antigravity, Hermes, Copilot, DeepAI, OpenCode, or Claude sessions into a `PROJECT_BRIEF` |
+| `hxg skills` / `hxg team` | Routes pluggable ECC skills and runs autonomous parallel git-worktree missions with Tier-0/1 gates |
+| `hxg center` / `hxg qualify` | Read-only multi-project board HUD (`SHA-256` verified) and OpenCode version canary qualification |
 | `hxg watch` | Opens a live auto-refreshing terminal monitor |
-| `hxg setup` | 30-second guided setup wizard for API URLs & keys |
-| `hxg mcp` | Runs the stdio MCP server (`fleet_health`, `fleet_status`, `fleet_ask`, `fleet_sessions`) |
+| `hxg setup` | 30-second guided setup wizard for API URLs & keys (`0600` permissions) |
+| `hxg mcp` | Runs the stdio MCP server (`fleet_*`, `team_*`, `center_snapshot` — 10 tools) |
 | `hxg bridge doctor` | Diagnoses WSL <-> Windows interop, path translation, binaries, ports and quoting hazards |
 | `hxg bridge path <path>` | Converts a path between Windows and Linux forms (`--to windows\|linux`) |
 | `hxg bridge exec --side windows\|linux -- <cmd>` | Runs one command on the chosen side (argv only, no shell) |

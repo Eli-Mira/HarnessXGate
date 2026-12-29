@@ -304,17 +304,17 @@ def detect_env(
     windows_home: str | None = None,
 ) -> BridgeEnv:
     """Detect the host without touching anything the caller did not inject."""
-    environ = os.environ if environ is None else environ
+    env_map = os.environ if environ is None else environ
     system = platform.system() if system is None else system
     is_windows = system == "Windows"
     if proc_version is None:
         proc_version = _read_proc_version()
     in_wsl = (not is_windows) and (
-        bool(environ.get("WSL_DISTRO_NAME"))
-        or bool(environ.get("WSL_INTEROP"))
+        bool(env_map.get("WSL_DISTRO_NAME"))
+        or bool(env_map.get("WSL_INTEROP"))
         or "microsoft" in (proc_version or "").lower()
     )
-    distro = (environ.get("WSL_DISTRO_NAME") or "").strip() or None
+    distro = (env_map.get("WSL_DISTRO_NAME") or "").strip() or None
     linux_home = None if is_windows else (home or str(pathlib.Path.home()))
     if windows_home is None and is_windows:
         candidate = str(pathlib.Path.home())

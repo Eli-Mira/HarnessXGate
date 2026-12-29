@@ -106,7 +106,13 @@ class TestWindowsToLinux(unittest.TestCase):
 
     def test_relative_path_resolves_against_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
-            self.assertEqual(wsl_bridge.windows_to_linux("sub\\file"), os.path.join(tmp, "sub", "file"))
+            expected_abs = os.path.realpath(os.path.join(tmp, "sub", "file"))
+            expected = (
+                wsl_bridge.windows_to_linux(expected_abs)
+                if os.name == "nt"
+                else expected_abs
+            )
+            self.assertEqual(wsl_bridge.windows_to_linux("sub\\file"), expected)
 
     def test_empty_path_raises(self) -> None:
         with self.assertRaises(wsl_bridge.BridgePathError):
@@ -156,9 +162,15 @@ class TestLinuxToWindows(unittest.TestCase):
 
     def test_relative_path_resolves_against_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            expected_abs = os.path.realpath(os.path.join(tmp, "sub", "file"))
+            expected = (
+                expected_abs
+                if os.name == "nt"
+                else "\\\\wsl.localhost\\Debian" + expected_abs.replace("/", "\\")
+            )
             self.assertEqual(
                 wsl_bridge.linux_to_windows("sub/file", distro="Debian"),
-                "\\\\wsl.localhost\\Debian" + os.path.join(tmp, "sub", "file").replace("/", "\\"),
+                expected,
             )
 
     def test_empty_path_raises(self) -> None:

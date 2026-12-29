@@ -87,7 +87,7 @@ def generate_ico(out_path: pathlib.Path) -> pathlib.Path:
     header = struct.pack("<HHH", 0, 1, len(sizes))
     offset = 6 + 16 * len(sizes)
     entries = bytearray()
-    for sz, png in zip(sizes, pngs):
+    for sz, png in zip(sizes, pngs, strict=True):
         w = 0 if sz >= 256 else sz
         h = 0 if sz >= 256 else sz
         entries.extend(struct.pack("<BBBBHHII", w, h, 0, 0, 1, 32, len(png), offset))
@@ -136,6 +136,10 @@ def main(argv: list[str] | None = None) -> int:
         "--paths",
         str(REPO_ROOT),
         "--hidden-import",
+        "harnessxgate.catalog",
+        "--hidden-import",
+        "harnessxgate.classifier",
+        "--hidden-import",
         "harnessxgate.cli",
         "--hidden-import",
         "harnessxgate.command_center",
@@ -144,9 +148,13 @@ def main(argv: list[str] | None = None) -> int:
         "--hidden-import",
         "harnessxgate.dashboard",
         "--hidden-import",
+        "harnessxgate.drivers",
+        "--hidden-import",
         "harnessxgate.mcp_server",
         "--hidden-import",
         "harnessxgate.router",
+        "--hidden-import",
+        "harnessxgate.routing_profiles",
         "--hidden-import",
         "harnessxgate.sandbox",
         "--hidden-import",
@@ -157,6 +165,8 @@ def main(argv: list[str] | None = None) -> int:
         "harnessxgate.team",
         "--hidden-import",
         "harnessxgate.watch",
+        "--hidden-import",
+        "harnessxgate.wsl_bridge",
         str(REPO_ROOT / "harnessxgate" / "desktop_app.py"),
     ]
     print("Running PyInstaller...")

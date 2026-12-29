@@ -313,6 +313,38 @@ class FleetStore:
         with self._tx() as con:
             con.execute("DELETE FROM events")
 
+    def get_engine_telemetry(self, *, window_s: float = 86400.0) -> dict[str, dict[str, Any]]:
+        """Aggregate rolling success rate and median (p50) latency per engine from completed runs."""
+        cutoff = time.time() - max(60.0, window_s)
+        with self._read_tx() as con:
+            rows = con.execute(
+                """
+                SELECT engine, ok, elapsed_s
+                FROM runs
+                WHERE status = 'done' AND COALESCE(finished_ts, started_ts) >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+        grouped: dict[str, list[tuple[bool, float]]] = {}
+        for row in rows:
+            eng = str(row["engine"] or "unknown")
+            if eng in ("auto", "unknown"):
+                continue
+            grouped.setdefault(eng, []).append((bool(row["ok"]), _safe_float(row["elapsed_s"], 0.0)))
+        out: dict[str, dict[str, Any]] = {}
+        for eng, samples in grouped.items():
+            total = len(samples)
+            ok_cnt = sum(1 for ok_flag, _ in samples if ok_flag)
+            ok_latencies = sorted(lat for ok_flag, lat in samples if ok_flag and lat > 0)
+            p50 = ok_latencies[len(ok_latencies) // 2] if ok_latencies else None
+            out[eng] = {
+                "total": total,
+                "ok": ok_cnt,
+                "success_rate": round(ok_cnt / total, 3) if total else 0.0,
+                "p50_elapsed_s": round(p50, 2) if p50 is not None else None,
+            }
+        return out
+
     def get_status(self, *, events_limit: int = 30, recent_limit: int = 20, ttl_s: float = 900.0) -> dict[str, Any]:
         now = time.time()
         cutoff = now - ttl_s
@@ -389,8 +421,9 @@ class FleetStore:
                 )
             if seen_ids:
                 placeholders = ",".join("?" for _ in seen_ids)
+                # Placeholders are literal '?' tokens; values bound via params.
                 con.execute(
-                    f"UPDATE model_catalog SET live=0 WHERE engine=? AND model_id NOT IN ({placeholders})",
+                    f"UPDATE model_catalog SET live=0 WHERE engine=? AND model_id NOT IN ({placeholders})",  # nosec B608
                     (engine, *seen_ids),
                 )
 
@@ -428,8 +461,9 @@ class FleetStore:
             clauses.append("live=1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._tx() as con:
+            # Clauses are static literals; all values are bound via params.
             rows = con.execute(
-                f"SELECT * FROM model_catalog {where} ORDER BY engine ASC, live DESC, model_id ASC",
+                f"SELECT * FROM model_catalog {where} ORDER BY engine ASC, live DESC, model_id ASC",  # nosec B608
                 params,
             ).fetchall()
         out: list[dict[str, Any]] = []
@@ -579,7 +613,11 @@ class FleetStore:
             params.append(status)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._tx() as con:
-            rows = con.execute(f"SELECT * FROM missions {where} ORDER BY created_at ASC", params).fetchall()
+            # Clauses are static literals; all values are bound via params.
+            rows = con.execute(
+                f"SELECT * FROM missions {where} ORDER BY created_at ASC",  # nosec B608
+                params,
+            ).fetchall()
         return [_decode_mission_row(r) for r in rows]
 
     def create_escalation(
