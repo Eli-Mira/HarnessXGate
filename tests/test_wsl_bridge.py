@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import tempfile
@@ -106,12 +107,11 @@ class TestWindowsToLinux(unittest.TestCase):
 
     def test_relative_path_resolves_against_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
-            expected_abs = os.path.realpath(os.path.join(tmp, "sub", "file"))
-            expected = (
-                wsl_bridge.windows_to_linux(expected_abs)
-                if os.name == "nt"
-                else expected_abs
-            )
+            resolved = (pathlib.Path(tmp) / "sub" / "file").resolve()
+            if resolved.drive:
+                expected = f"/mnt/{resolved.drive[0].lower()}" + resolved.as_posix()[2:]
+            else:
+                expected = resolved.as_posix()
             self.assertEqual(wsl_bridge.windows_to_linux("sub\\file"), expected)
 
     def test_empty_path_raises(self) -> None:
@@ -162,16 +162,12 @@ class TestLinuxToWindows(unittest.TestCase):
 
     def test_relative_path_resolves_against_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
-            expected_abs = os.path.realpath(os.path.join(tmp, "sub", "file"))
-            expected = (
-                expected_abs
-                if os.name == "nt"
-                else "\\\\wsl.localhost\\Debian" + expected_abs.replace("/", "\\")
-            )
-            self.assertEqual(
-                wsl_bridge.linux_to_windows("sub/file", distro="Debian"),
-                expected,
-            )
+            resolved = (pathlib.Path(tmp) / "sub" / "file").resolve()
+            if resolved.drive:
+                expected = str(resolved)
+            else:
+                expected = "\\\\wsl.localhost\\Debian" + resolved.as_posix().replace("/", "\\")
+            self.assertEqual(wsl_bridge.linux_to_windows("sub/file", distro="Debian"), expected)
 
     def test_empty_path_raises(self) -> None:
         with self.assertRaises(wsl_bridge.BridgePathError):
