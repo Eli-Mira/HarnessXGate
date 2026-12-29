@@ -1,0 +1,6 @@
+# Verified synthetic unit-test fixtures (secret-redaction / Tier-0 diff tests & model ID string)
+bdedf012b0ee6a6bccbfdae64d3a0e2ba8d7c4c4:tests/test_team_sandbox_seeder.py:jwt:69
+bdedf012b0ee6a6bccbfdae64d3a0e2ba8d7c4c4:tests/test_team_sandbox_seeder.py:generic-api-key:294
+bdedf012b0ee6a6bccbfdae64d3a0e2ba8d7c4c4:tests/test_team_sandbox_seeder.py:generic-api-key:344
+bdedf012b0ee6a6bccbfdae64d3a0e2ba8d7c4c4:tests/test_team_sandbox_seeder.py:generic-api-key:350
+bdedf012b0ee6a6bccbfdae64d3a0e2ba8d7c4c4:tests/test_router_deep.py:generic-api-key:382
