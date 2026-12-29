@@ -139,27 +139,27 @@ def _state_file_lock() -> Iterator[None]:
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     _LOCK_LOCAL.depth = 1
     try:
-        if os.name == "nt":  # pragma: no cover
+        if sys.platform == "win32":  # pragma: no cover
             import msvcrt
 
             msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
         else:
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)  # type: ignore[attr-defined]
+            fcntl.flock(fd, fcntl.LOCK_EX)
         with _STATE_LOCK:
             yield
     finally:
         _LOCK_LOCAL.depth = 0
         try:
-            if os.name == "nt":  # pragma: no cover
+            if sys.platform == "win32":  # pragma: no cover
                 import msvcrt
 
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             else:
                 import fcntl
 
-                fcntl.flock(fd, fcntl.LOCK_UN)  # type: ignore[attr-defined]
+                fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError as exc:
             logger.debug("State file unlock failed: %s", exc)
         os.close(fd)
