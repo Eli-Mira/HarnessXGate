@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import logging
 import os
 import secrets
 import threading
@@ -12,7 +13,9 @@ import time
 import urllib.parse
 from typing import Any
 
-from harnessxgate import __version__, command_center, context_seeder, router, sandbox, skills, team
+from harnessxgate import __version__, command_center, context_seeder, router, sandbox, skills, team, wsl_bridge
+
+logger = logging.getLogger("harnessxgate.dashboard")
 
 _HEALTH_LOCK = threading.Lock()
 _health_cache: dict[str, Any] = {"t": 0.0, "data": None}
@@ -120,12 +123,25 @@ HTML = r"""<!doctype html>
   .tag{color:var(--muted);font-size:12px}
   .actions{display:flex;gap:8px;flex-wrap:wrap}
   button{cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--fg);
-         padding:7px 13px;border-radius:7px;font:500 12px/1.2 inherit;transition:.15s}
+         padding:7px 13px;border-radius:7px;font:500 12px/1.2 inherit;transition:border-color .15s,color .15s,transform .08s;white-space:nowrap}
   button:hover{border-color:var(--gold);color:var(--gold)}
+  button:active{transform:translateY(1px)}
+  button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
   button.primary{background:var(--gold);color:#141210;border-color:var(--gold);font-weight:600}
   button.primary:hover{filter:brightness(1.08);color:#141210}
+  button.danger{border-color:var(--red);color:var(--red)}
+  button.danger:hover{background:var(--red-soft);color:var(--red)}
   button.active{border-color:var(--gold);background:var(--gold-soft);color:var(--gold)}
-  button:disabled{opacity:.5;cursor:not-allowed}
+  button:disabled{opacity:.5;cursor:not-allowed;transform:none}
+  .num{font-variant-numeric:tabular-nums}
+  .inspector{display:none;margin-top:12px;background:var(--panel);border:1px solid var(--gold);border-radius:var(--radius);padding:14px 16px}
+  .inspector.open{display:block}
+  .skill-chip{display:inline-block;font-size:11px;padding:1px 7px;border-radius:5px;background:#202026;color:#d6d1c9;margin:2px 4px 2px 0;border:1px solid #2d2d35}
+  .doctor-box{display:none;margin-top:10px;background:#101013;border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;font-size:12px}
+  .doctor-box.open{display:block}
+  .stream-caret::after{content:"▍";color:var(--gold);margin-left:2px;animation:blink 1s steps(1) infinite}
+  @keyframes blink{50%{opacity:0}}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
   main{padding:20px 26px 64px;max-width:1280px;margin:0 auto}
   .section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:24px 0 10px}
   h2{font:600 12px/1.2 inherit;letter-spacing:1.5px;text-transform:uppercase;color:var(--gold);margin:0}
@@ -274,6 +290,10 @@ HTML = r"""<!doctype html>
           <option value="ollama">Ollama (Offline)</option>
         </select>
       </label>
+      <label class="tag" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+        <input type="checkbox" id="ask-stream" checked style="accent-color:var(--gold)">
+        Stream SSE
+      </label>
       <button class="primary" id="btn-run" onclick="runPrompt()">Run Prompt</button>
     </div>
     <textarea id="ask-prompt" placeholder="Continue working from your seeded context or ask any coding task..."></textarea>
@@ -297,6 +317,16 @@ HTML = r"""<!doctype html>
     </div>
   </div>
   <div id="projects-table" class="empty">No autonomous projects yet.</div>
+  <div id="mission-inspector" class="inspector">
+    <div class="section-head" style="margin-top:0">
+      <h2 id="inspector-title">Mission Inspector</h2>
+      <div class="actions">
+        <button onclick="inspectProject(inspectedProjectId, inspectedProjectName)">Reload Missions</button>
+        <button onclick="closeInspector()">Close</button>
+      </div>
+    </div>
+    <div id="inspector-body" class="empty">Pick a project to inspect its missions, ECC skills, diffs, and Tier-1 sign-off.</div>
+  </div>
 
   <!-- NEEDS ELI ONLY INBOX -->
   <div class="section-head">
@@ -307,15 +337,17 @@ HTML = r"""<!doctype html>
 
   <!-- AI ENGINES & HUD -->
   <div class="section-head">
-    <h2>AI Engines (5-Engine Fleet)</h2>
+    <h2>AI Engines (5-Engine Fleet · Adaptive Telemetry)</h2>
     <div class="actions">
       <button onclick="engineAction('/api/engines/opencode/start', this)">Start OpenCode</button>
       <button onclick="engineAction('/api/engines/opencode/qualify', this)">Qualify OpenCode</button>
       <button onclick="engineAction('/api/engines/deepai/start', this)">Start DeepAI</button>
+      <button id="btn-bridge" onclick="runBridgeDoctor()">Bridge Doctor</button>
       <span class="tag" id="ready-count">checking…</span>
     </div>
   </div>
   <div class="grid" id="engines"></div>
+  <div id="bridge-doctor-box" class="doctor-box"></div>
 
   <div class="section-head">
     <h2>Command Center HUD</h2>
@@ -355,6 +387,8 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
 
 let currentAgentFilter = 'all';
 const selectedSpecs = new Set();
+let inspectedProjectId = null;
+let inspectedProjectName = '';
 
 function statusBadge(st) {
   const s = String(st || '').toLowerCase();
@@ -542,23 +576,122 @@ async function resolveEscalation(id) {
   refresh(false);
 }
 
+function closeInspector() {
+  inspectedProjectId = null;
+  $('mission-inspector').classList.remove('open');
+}
+
+async function inspectProject(pid, pname) {
+  if (!pid) return;
+  inspectedProjectId = pid;
+  inspectedProjectName = pname || pid;
+  $('inspector-title').textContent = `Mission Inspector · ${inspectedProjectName} (${pid})`;
+  $('mission-inspector').classList.add('open');
+  $('inspector-body').innerHTML = '<div class="empty">Loading missions…</div>';
+  const data = await get(`/api/team/missions?project_id=${encodeURIComponent(pid)}`);
+  const missions = data.missions || [];
+  if (!missions.length) {
+    $('inspector-body').innerHTML = '<div class="empty">No missions planned yet — click Plan DAG on this project.</div>';
+    return;
+  }
+  $('inspector-body').innerHTML =
+    `<table><thead><tr><th>Mission</th><th>Role &amp; Skills</th><th>Status &amp; Gate</th><th>Changed Files</th><th>Controls</th></tr></thead><tbody>` +
+    missions.map(m => {
+      const [lbl, bcls] = statusBadge(m.status);
+      const rawSkills = m.assigned_skills || m.skills || [];
+      const skList = rawSkills.map(s => `<span class="skill-chip">${esc(s)}</span>`).join('') || '<span class="tag">none</span>';
+      const mRes = m.result || {};
+      const rawFiles = mRes.changed_files || m.changed_files || [];
+      const files = rawFiles.slice(0, 6).map(f => `<div class="mono">${esc(f)}</div>`).join('') || '<span class="tag">—</span>';
+      const vObj = mRes.verify || m.verify;
+      const verifyOk = vObj && typeof vObj.ok === 'boolean'
+        ? (vObj.ok ? '<span class="badge ok">verify ok</span>' : '<span class="badge err">verify fail</span>')
+        : '';
+      const sObj = m.signoff || {};
+      const opSign = mRes.verdict
+        || ((sObj.approvals && sObj.approvals.length) ? 'approved' : (sObj.rejections && sObj.rejections.length) ? 'rejected' : '')
+        || (m.review && m.review.verdict) || '';
+      const rev = opSign ? `<span class="badge gold">${esc(opSign)}</span>` : '';
+      const attempts = m.repair_attempts ?? m.attempts ?? 0;
+      const mid = esc(m.id);
+      return `<tr>
+        <td><b>${esc(m.title)}</b><div class="tag mono">${mid} · attempts ${esc(attempts)}</div></td>
+        <td><span class="badge muted" style="margin-bottom:4px;display:inline-block">${esc(m.role || 'coder')}</span><div>${skList}</div></td>
+        <td><span class="badge ${bcls}">${esc(lbl)}</span> ${verifyOk} ${rev}</td>
+        <td>${files}</td>
+        <td style="white-space:nowrap">
+          <button data-mid="${mid}" onclick="signoffMission(this.dataset.mid, true)">Approve</button>
+          <button data-mid="${mid}" onclick="signoffMission(this.dataset.mid, false)">Reject</button>
+          <button class="danger" data-mid="${mid}" onclick="cancelMissionUi(this.dataset.mid)">Cancel</button>
+        </td>
+      </tr>`;
+    }).join('') + `</tbody></table>`;
+}
+
+async function signoffMission(mid, approved) {
+  const res = await postJson('/api/team/missions/signoff', {
+    mission_id: mid,
+    approved,
+    verdict: approved ? 'approved' : 'rejected',
+    rationale: approved ? 'Approved via Mission Inspector' : 'Rejected via Mission Inspector'
+  });
+  $('team-msg').textContent = res.ok ? `Mission ${mid} marked ${approved ? 'completed' : 'rejected'}` : `Sign-off failed: ${res.error}`;
+  if (inspectedProjectId) inspectProject(inspectedProjectId, inspectedProjectName);
+  refresh(false);
+}
+
+async function cancelMissionUi(mid) {
+  const res = await postJson('/api/team/missions/cancel', {mission_id: mid, reason: 'cancelled_from_dashboard'});
+  $('team-msg').textContent = res.ok ? `Cancelled mission ${mid}` : `Cancel failed: ${res.error}`;
+  if (inspectedProjectId) inspectProject(inspectedProjectId, inspectedProjectName);
+  refresh(false);
+}
+
+async function runBridgeDoctor() {
+  const btn = $('btn-bridge');
+  const box = $('bridge-doctor-box');
+  btn.disabled = true; btn.textContent = 'Checking…';
+  box.classList.add('open');
+  box.innerHTML = '<span class="tag">Running WSL2 bridge diagnostics…</span>';
+  try {
+    const res = await get('/api/bridge/doctor');
+    const doc = res.doctor || res;
+    const checks = (doc.checks || []).map(c => {
+      const cls = c.ok ? 'ok' : (c.severity === 'warn' ? 'warn' : 'err');
+      return `<div style="margin:4px 0"><span class="badge ${cls}">${c.ok ? 'OK' : 'WARN'}</span> <b>${esc(c.name)}</b> <span class="tag mono">${esc(c.detail || '')}</span></div>`;
+    }).join('');
+    box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <b>WSL Bridge Doctor · host=${esc(doc.host_os || '?')} · distro=${esc(doc.distro || 'none')}</b>
+      <button onclick="$('bridge-doctor-box').classList.remove('open')">Hide</button>
+    </div>${checks || `<pre class="code">${esc(JSON.stringify(doc, null, 2))}</pre>`}`;
+  } finally {
+    btn.disabled = false; btn.textContent = 'Bridge Doctor';
+  }
+}
+
 async function refresh(forceHealth = false) {
   const btn = $('btn-refresh');
   if (forceHealth) { btn.disabled = true; btn.textContent = 'Checking…'; }
-  const [state, health, center] = await Promise.all([
+  const [state, health, center, telRes] = await Promise.all([
     get('/api/status'),
     get(forceHealth ? '/api/health?force=1' : '/api/health'),
-    get(forceHealth ? '/api/center?force=1' : '/api/center')
+    get(forceHealth ? '/api/center?force=1' : '/api/center'),
+    get('/api/telemetry')
   ]);
   if (forceHealth) { btn.disabled = false; btn.textContent = 'Refresh All'; }
   $('clock').textContent = new Date().toLocaleTimeString();
 
+  const tel = telRes.telemetry || {};
   const engines = Object.entries(health).filter(([k]) => k !== 'error');
   const readyCount = engines.filter(([, d]) => d.status === 'healthy').length;
   $('ready-count').textContent = `${readyCount} of ${engines.length} engines ready`;
   $('engines').innerHTML = engines.length
     ? engines.map(([name, d]) => {
         const [label, bcls, dot] = statusBadge(d.status);
+        const t = tel[name];
+        const tLine = t && t.total
+          ? `24h: ${Math.round((t.success_rate || 0) * 100)}% ok (${t.ok}/${t.total}) · p50 ${t.p50_elapsed_s}s`
+          : '';
         const detail = [
           d.version || '',
           d.model_count ? `${d.model_count} models` : '',
@@ -571,6 +704,7 @@ async function refresh(forceHealth = false) {
             <span class="badge ${bcls}">${esc(label)}</span>
           </div>
           <div class="meta">${esc(detail || 'Ready')}</div>
+          ${tLine ? `<div class="meta num" style="color:var(--gold)">${esc(tLine)}</div>` : ''}
         </div>`;
       }).join('')
     : `<div class="empty">Health unavailable</div>`;
@@ -611,6 +745,7 @@ async function refresh(forceHealth = false) {
         <td class="mono">${esc(p.target_branch)}</td>
         <td>${p.context_brief ? `<span class="badge ok">${p.context_brief.length} chars</span>` : '<span class="tag">none</span>'}</td>
         <td style="white-space:nowrap">
+          <button data-pid="${esc(p.id)}" data-pname="${esc(p.name)}" onclick="inspectProject(this.dataset.pid, this.dataset.pname)">Inspect</button>
           <button data-pid="${esc(p.id)}" data-pname="${esc(p.name)}" onclick="planTeamProject(this.dataset.pid, this.dataset.pname)">Plan DAG</button>
           <button class="primary" data-pid="${esc(p.id)}" onclick="runTeamProject(this.dataset.pid)">Run Team</button>
         </td>
@@ -685,17 +820,69 @@ async function runPrompt() {
   const prompt = $('ask-prompt').value.trim();
   if (!prompt) return;
   const btn = $('btn-run');
-  btn.disabled = true; btn.textContent = 'Running…';
+  const useStream = $('ask-stream') && $('ask-stream').checked;
+  const t0 = performance.now();
+  btn.disabled = true; btn.textContent = useStream ? 'Streaming…' : 'Running…';
   $('reply-box').style.display = 'block';
-  $('reply-meta').textContent = 'Routing through HarnessXGate v2…';
+  $('reply-meta').textContent = useStream ? 'Streaming live from HarnessXGate v2…' : 'Routing through HarnessXGate v2…';
   $('reply-text').textContent = '';
+  const payload = {
+    prompt,
+    context_brief: $('seeded-brief').value.trim(),
+    task: $('ask-task').value,
+    engine: $('ask-engine').value
+  };
   try {
-    const data = await postJson('/api/ask', {
-      prompt,
-      context_brief: $('seeded-brief').value.trim(),
-      task: $('ask-task').value,
-      engine: $('ask-engine').value
-    });
+    if (useStream) {
+      $('reply-text').classList.add('stream-caret');
+      const r = await fetch('/api/ask/stream', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-HarnessXGate-Token': DASH_TOKEN},
+        body: JSON.stringify(payload)
+      });
+      if (!r.ok || !r.body) {
+        const err = await r.text();
+        $('reply-meta').textContent = `Stream error (${r.status})`;
+        $('reply-text').textContent = err;
+        return;
+      }
+      const reader = r.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let lastMeta = {};
+      while (true) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, {stream: true});
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const frame of parts) {
+          const line = frame.split('\n').find(l => l.startsWith('data:'));
+          if (!line) continue;
+          try {
+            const ev = JSON.parse(line.slice(5).trim());
+            if (ev.type === 'delta' && ev.delta) {
+              $('reply-text').textContent += ev.delta;
+              lastMeta = ev;
+              $('reply-meta').textContent = `Streaming from ${ev.engine || 'fleet'} / ${ev.model || 'auto'}…`;
+            } else if (ev.type === 'done') {
+              lastMeta = ev;
+              if (!ev.ok && !$('reply-text').textContent) {
+                $('reply-text').textContent = JSON.stringify(ev.attempts || ev, null, 2);
+              }
+            }
+          } catch {}
+        }
+      }
+      const dt = ((performance.now() - t0) / 1000).toFixed(2);
+      if (lastMeta.ok === false) {
+        $('reply-meta').textContent = `All engines failed (${dt}s)`;
+      } else {
+        $('reply-meta').textContent = `Answered by ${lastMeta.engine || 'fleet'} / ${lastMeta.model || 'auto'} in ${lastMeta.elapsed_s || dt}s (SSE)`;
+      }
+      return;
+    }
+    const data = await postJson('/api/ask', payload);
     if (data.ok) {
       const fo = (data.failover_from || []).length ? ` · auto-switched after ${data.failover_from.length} retry` : '';
       $('reply-meta').textContent = `Answered by ${data.engine} / ${data.model} in ${data.elapsed_s}s${fo}`;
@@ -708,6 +895,7 @@ async function runPrompt() {
     $('reply-meta').textContent = 'Request error';
     $('reply-text').textContent = String(err);
   } finally {
+    $('reply-text').classList.remove('stream-caret');
     btn.disabled = false; btn.textContent = 'Run Prompt';
     refresh(false);
   }
@@ -739,7 +927,31 @@ setInterval(() => refresh(false), 2000);
 </script>
 </body>
 </html>
-""".replace("__VERSION__", __version__)
+""".replace("__VERSION__", __version__)  # nosec B608
+
+
+def _bridge_doctor_snapshot() -> dict[str, Any]:
+    env = wsl_bridge.detect_env()
+    rows = wsl_bridge.run_doctor(env, wsl_bridge.live_probes(env))
+    if isinstance(rows, dict):
+        return rows
+    checks = [
+        {
+            "name": r.check,
+            "status": r.status,
+            "ok": r.status in (wsl_bridge.PASS, wsl_bridge.SKIP),
+            "severity": "warn" if r.status == wsl_bridge.WARN else r.status.lower(),
+            "detail": r.detail,
+        }
+        for r in rows
+    ]
+    return {
+        "host_os": env.system,
+        "in_wsl": env.in_wsl,
+        "distro": env.distro,
+        "ok": wsl_bridge.doctor_exit_code(rows) == 0,
+        "checks": checks,
+    }
 
 
 class DashboardHandler(http.server.BaseHTTPRequestHandler):
@@ -760,6 +972,16 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         )
         self.end_headers()
         self.wfile.write(data)
+        self.wfile.flush()
+
+    def _drain_small_body(self) -> None:
+        """Drain tiny unread POST bodies before 4xx close to avoid Windows TCP RST (WinError 10053)."""
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+            if 0 < length <= 4096:
+                self.rfile.read(length)
+        except (ValueError, OSError):
+            pass
 
     def _read_json_body(self) -> dict[str, Any] | None:
         ctype = (self.headers.get("Content-Type") or "").lower()
@@ -784,7 +1006,22 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             return None
         return body
 
+    def _host_is_loopback(self) -> tuple[bool, str]:
+        """Validate Host header is strictly loopback (127.0.0.1, localhost, or ::1)."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return False, ""
+        try:
+            hostname = (urllib.parse.urlsplit(f"//{host}").hostname or "").lower()
+        except ValueError:
+            return False, host
+        return hostname in ("127.0.0.1", "localhost", "::1"), host
+
     def do_GET(self) -> None:  # noqa: N802
+        ok_host, _ = self._host_is_loopback()
+        if not ok_host:
+            self._send('{"ok": false, "error": "Forbidden host"}', "application/json", status=403)
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
@@ -798,6 +1035,16 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/health":
             force = qs.get("force", ["0"])[0] == "1"
             self._send(json.dumps(get_health(force=force), indent=2, ensure_ascii=False), "application/json")
+        elif path == "/api/telemetry":
+            self._send(
+                json.dumps({"ok": True, "telemetry": router.get_engine_telemetry()}, indent=2, ensure_ascii=False),
+                "application/json",
+            )
+        elif path == "/api/bridge/doctor":
+            self._send(
+                json.dumps({"ok": True, "doctor": _bridge_doctor_snapshot()}, indent=2, ensure_ascii=False),
+                "application/json",
+            )
         elif path == "/api/catalog":
             self._send(
                 json.dumps(
@@ -839,19 +1086,27 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             self._send(html, "text/html; charset=utf-8")
 
     def _post_guard_ok(self) -> bool:
-        """Host must be loopback (DNS-rebinding), Origin if present must match Host, token if set."""
-        host = (self.headers.get("Host") or "").strip().lower()
-        hostname = host.rsplit(":", 1)[0].strip("[]")
-        if hostname not in ("127.0.0.1", "localhost", "::1"):
+        """Host must be loopback (DNS-rebinding), Origin if present must match loopback Host, token if set."""
+        ok_host, host = self._host_is_loopback()
+        if not ok_host:
+            self._drain_small_body()
             self._send('{"ok": false, "error": "Forbidden host"}', "application/json", status=403)
             return False
         origin = (self.headers.get("Origin") or "").strip()
         if origin:
             parsed = urllib.parse.urlparse(origin)
-            if f"{parsed.hostname}:{parsed.port}" != host and parsed.hostname not in ("127.0.0.1", "localhost"):
+            origin_host = (parsed.hostname or "").lower()
+            try:
+                req_port = urllib.parse.urlsplit(f"//{host}").port
+            except ValueError:
+                req_port = None
+            port_ok = (parsed.port is None or req_port is None or parsed.port == req_port)
+            if origin_host not in ("127.0.0.1", "localhost", "::1") or not port_ok:
+                self._drain_small_body()
                 self._send('{"ok": false, "error": "Forbidden origin"}', "application/json", status=403)
                 return False
         if _RUN_TOKEN and not secrets.compare_digest(self.headers.get("X-HarnessXGate-Token") or "", _RUN_TOKEN):
+            self._drain_small_body()
             self._send('{"ok": false, "error": "Bad or missing dashboard token"}', "application/json", status=403)
             return False
         return True
@@ -962,7 +1217,11 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             if not pid or not router.get_store().get_project(pid):
                 self._send('{"ok": false, "error": "Unknown project_id"}', "application/json", status=404)
                 return
-            max_w = max(1, min(int(body.get("max_workers", 3)), 6))
+            try:
+                max_w = max(1, min(int(body.get("max_workers", 3)), 6))
+            except (ValueError, TypeError):
+                self._send('{"ok": false, "error": "max_workers must be an integer"}', "application/json", status=400)
+                return
             threading.Thread(
                 target=team.run_project,
                 kwargs={"project_id": pid, "max_workers": max_w, "headless_review": True},
@@ -982,6 +1241,109 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 return
             rec = router.get_store().resolve_escalation(eid, str(body.get("resolution") or "resolved"))
             self._send(json.dumps({"ok": bool(rec), "escalation": rec}, ensure_ascii=False), "application/json")
+            return
+        if path == "/api/team/missions/signoff":
+            if not self._post_guard_ok():
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            mid = str(body.get("mission_id") or "").strip()
+            if not mid:
+                self._send('{"ok": false, "error": "mission_id required"}', "application/json", status=400)
+                return
+            store = router.get_store()
+            mission = store.get_mission(mid)
+            if not mission:
+                self._send('{"ok": false, "error": "Unknown mission_id"}', "application/json", status=404)
+                return
+            approved = bool(body.get("approved", True))
+            verdict = str(body.get("verdict") or ("approved" if approved else "rejected"))
+            rationale = str(body.get("rationale") or "")[:400]
+            team.record_signoff(
+                mission_id=mid,
+                reviewer="operator",
+                family="human",
+                approved=approved,
+                notes=rationale,
+            )
+            mission = store.get_mission(mid) or mission
+            result = dict(mission.get("result") or {})
+            result["verdict"] = verdict
+            result["operator_signoff"] = {
+                "approved": approved,
+                "verdict": verdict,
+                "rationale": rationale,
+                "at": time.time(),
+            }
+            mission["result"] = result
+            mission["status"] = "completed" if approved else "rejected"
+            store.upsert_mission(mission)
+            router._emit_event(f"[team] mission={mid} signoff approved={approved}")
+            self._send(json.dumps({"ok": True, "mission": mission}, ensure_ascii=False), "application/json")
+            return
+        if path == "/api/team/missions/cancel":
+            if not self._post_guard_ok():
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            mid = str(body.get("mission_id") or "").strip()
+            if not mid:
+                self._send('{"ok": false, "error": "mission_id required"}', "application/json", status=400)
+                return
+            res = team.cancel_mission(mid, reason=str(body.get("reason") or "cancelled_by_operator"))
+            status_code = 200 if res.get("ok") else 404
+            self._send(json.dumps(res, ensure_ascii=False), "application/json", status=status_code)
+            return
+        if path == "/api/ask/stream":
+            if not self._post_guard_ok():
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            prompt = str(body.get("prompt", "")).strip()
+            if not prompt:
+                self._send('{"ok": false, "error": "Prompt is required"}', "application/json", status=400)
+                return
+            ctx_brief = str(body.get("context_brief") or "").strip()
+            effective_prompt = (
+                f"## Seeded Prior Context\n{ctx_brief[:4500]}\n\n## Current Request\n{prompt}" if ctx_brief else prompt
+            )
+            engine = str(body.get("engine", "auto"))
+            task = str(body.get("task", "auto"))
+            if engine not in {"auto", "opencode", "copilot", "freellmapi", "deepai", "ollama"}:
+                engine = "auto"
+            if task not in {"auto", "quick", "code", "deep", "review"}:
+                task = "auto"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+            self.end_headers()
+            try:
+                for chunk in router.stream_ask(
+                    prompt=effective_prompt,
+                    engine=engine,
+                    task=task,
+                    workdir=_dashboard_workdir(),
+                    timeout=120.0,
+                ):
+                    frame = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode()
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                logger.debug("SSE client disconnected early")
+            except Exception as exc:
+                logger.warning("SSE stream failed: %s", exc)
+                try:
+                    err_frame = f"data: {json.dumps({'type': 'done', 'ok': False, 'error': str(exc)})}\n\n".encode()
+                    self.wfile.write(err_frame)
+                    self.wfile.flush()
+                except OSError:
+                    pass
             return
         if path == "/api/ask":
             if not self._post_guard_ok():
@@ -1038,6 +1400,7 @@ def run_server(
         pass
     finally:
         _ACTIVE_SERVER = None
+        _RUN_TOKEN = None
         server.server_close()
     return 0
 

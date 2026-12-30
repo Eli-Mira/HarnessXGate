@@ -707,7 +707,7 @@ def seed_project_context(
         if proj:
             proj["context_brief"] = brief
             store.upsert_project(proj)
-        inst_id = "seed-" + hashlib.sha256(f"{project_id}:{brief[:200]}".encode("utf-8")).hexdigest()[:12]
+        inst_id = "seed-" + hashlib.sha256(f"{project_id}:{brief[:200]}".encode()).hexdigest()[:12]
         store.upsert_instinct(
             instinct_id=inst_id,
             project_key=project_id,

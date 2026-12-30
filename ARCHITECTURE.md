@@ -62,16 +62,22 @@
 
 | Module | Responsibility |
 | --- | --- |
-| `store.py` | SQLite WAL database (`runs`, `events`, `model_catalog`, `projects`, `missions`, `escalations`, `instincts`), stale-run reaper, rate-limit cooldown tracking, legacy JSON state mirror. |
-| `router.py` | Unified 5-engine dispatcher (`opencode`, `copilot`, `freellmapi`, `deepai`, `ollama`), task classifier, live model catalog discovery, cooldown-aware failover, Brain profiles, detailed session inspection. |
+| `store.py` | SQLite WAL database (`runs`, `events`, `model_catalog`, `projects`, `missions`, `escalations`, `instincts`), stale-run reaper, rate-limit cooldown tracking, rolling 24h engine telemetry (`get_engine_telemetry`), legacy JSON state mirror. |
+| `classifier.py` | Task classifier (`quick`, `code`, `deep`, `review`), curated/free model ladders, Tier-1 Brain profiles, and rate-limit detection. |
+| `catalog.py` | Live multi-engine model discovery, cooldown filtering, and rolling telemetry adaptive engine ranking (`rank_engines_adaptive`). |
+| `drivers.py` | Isolated engine drivers (`opencode`, `copilot`, `freellmapi` + SSE `stream_freellmapi`, `deepai` HTTP SSE & `pi` CLI, `ollama`), health checks, service launchers, and session inspectors. |
+| `routing_profiles.py` | Provider-aware free-tier & strong-tier routing profiles (`Nara`, `Kitani`, `Inferway`, `Malibu`, `Pollinations`, `OpenRouter :free`). |
+| `router.py` | Compact (<600-line) public router facade re-exporting symbols cleanly, orchestrating failover, `stream_ask()` SSE streaming, and `dispatch_brain()`. |
+| `wsl_bridge.py` | Deterministic Windows <-> WSL2 path translation, quoting hazard detector, safe argv-only cross-side `exec`, and `bridge doctor` diagnostics. |
 | `skills.py` | Pluggable `affaan-m/ecc` loader (`agents/*.md`, `skills/*/SKILL.md`) + local skills discovery, S2 category scoring, SHA-256 pinning/conflict checks, Tier-1 dynamic skill selector, `pack sync`. |
-| `context_seeder.py` | Multi-source transcript/session/markdown ingestion (OpenCode, Copilot, DeepAI, Antigravity `transcript.jsonl`, Obsidian/docs), regex secret/PII redactor, FreeLLMAPI-backed brief distillation with offline fallback. |
-| `sandbox.py` | Tier-0 diff/secret/scope/command scanner, Tier-1 protected-path detector, Podman-first/Docker container sandbox runner, OpenCode qualification canary guard. |
-| `team.py` | Autonomous project & DAG mission engine, git worktree pool, parallel worker execution, self-repair loop (max 3), Tier-1 cross-family consensus sign-off, Eli-only escalation queue, ECC instinct capture. |
+| `context_seeder.py` | Multi-source transcript/session/markdown ingestion (Antigravity, Hermes/Lain, Copilot, DeepAI, OpenCode, Claude, Obsidian/docs), regex secret/PII redactor, FreeLLMAPI-backed brief distillation with offline fallback. |
+| `sandbox.py` | Tier-0 diff/secret/scope/command scanner, Tier-1 protected-path detector, Podman-first/Docker container sandbox runner (`--network=none`), ECC `scripts/harness-audit.js` integration, OpenCode qualification canary guard. |
+| `team.py` | Autonomous project & DAG mission engine, bounded repo-map & learned instincts read-back injection, parallel git worktree pool, bounded auto-conflict resolver, safe `cancel_mission`, self-repair loop (max 3), Tier-1 cross-family consensus sign-off, Eli-only escalation queue. |
 | `command_center.py` | Read-only multi-project TOML registry scanner with SHA-256 immutability verification, git health findings, and unified Command Center HUD snapshot builder. |
-| `dashboard.py` | Hardened loopback HTTP server (`:7878`, per-run CSRF token, `Host`/`Origin` checks), PWA `manifest.json`, standalone app launcher (`hxg app`), unified UI tabs (Quick Ask, Engines & Live Catalog, Autonomous Team & Escalations, Command Center Boards, Event Log). |
-| `mcp_server.py` | Zero-dependency JSON-RPC stdio MCP server exposing `fleet_health`, `fleet_status`, `fleet_ask`, `fleet_sessions`, `fleet_catalog`, `fleet_context_seed`, `fleet_skills`, `team_project`, `team_mission`, `center_snapshot`. |
-| `cli.py` | Unified `hxg` CLI (`ui`, `app`, `health`, `status`, `catalog`, `ask`, `sessions`, `context`, `skills`, `pack`, `team`, `escalations`, `center`, `qualify`, `watch`, `mcp`, `setup`). |
+| `dashboard.py` | Hardened loopback HTTP server (`:7878`, per-run CSRF token, `Host`/`Origin` checks), live SSE `/api/ask/stream`, Mission Inspector (`signoff`/`cancel`), Bridge Doctor & Adaptive Telemetry HUD, PWA `manifest.json`. |
+| `desktop_app.py` | Standalone Windows `.exe` / `hxg app` single-instance launcher opening a frameless browser app window (`Edge`/`Chrome --app=`) without Electron overhead. |
+| `mcp_server.py` | Zero-dependency JSON-RPC stdio MCP server (UTF-8 safe on Windows) exposing `fleet_health`, `fleet_status`, `fleet_ask`, `fleet_sessions`, `fleet_catalog`, `fleet_context_seed`, `fleet_skills`, `team_project`, `team_mission`, `center_snapshot`. |
+| `cli.py` | Unified `hxg` CLI (`ui`, `app`, `health`, `status`, `catalog`, `ask`, `sessions`, `context`, `skills`, `pack`, `team`, `escalations`, `center`, `qualify`, `bridge`, `watch`, `mcp`, `setup`). |
 
 ---
 

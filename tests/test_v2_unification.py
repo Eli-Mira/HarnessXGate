@@ -276,7 +276,7 @@ class TestHarnessXGateV2(unittest.TestCase):
             use_brain=False,
         )
         self.assertTrue(planned["ok"])
-        m1_id, m2_id = planned["missions"][0]["id"], planned["missions"][1]["id"]
+        m1_id, _m2_id = planned["missions"][0]["id"], planned["missions"][1]["id"]
 
         # Simulate worker: m1 fails once then self-repairs on attempt 2; m2 writes auth_guard.py
         def fake_worker(mission: dict, workdir: str, prompt: str, attempt: int) -> dict:
@@ -435,7 +435,8 @@ class TestHarnessXGateV2(unittest.TestCase):
             srv.server_close()
 
     def test_antigravity_hermes_and_deepai_clean_dialogue_extraction(self) -> None:
-        import os, sqlite3
+        import os
+        import sqlite3
 
         # 1. Antigravity transcript: USER_INPUT + PLANNER_RESPONSE kept, GENERIC tool noise dropped
         agy_brain = self.tmp / "agy_brain"

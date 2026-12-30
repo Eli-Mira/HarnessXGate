@@ -42,7 +42,7 @@ def _log(msg: str) -> None:
 
 
 def _show_error_dialog(title: str, message: str) -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         try:
             ctypes.windll.user32.MessageBoxW(None, str(message), str(title), 0x10)
             return
